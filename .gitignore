@@ -23,3 +23,6 @@ htmlcov/
 # Build outputs
 build/
 dist/
+
+# Temp files
+notes/
