@@ -6,8 +6,6 @@ import httpx
 
 from forge_agent.config import ProviderConfig
 
-GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
-
 
 class GroqProvider:
     """Send prompts to Groq's OpenAI-compatible chat completions API."""
@@ -19,8 +17,12 @@ class GroqProvider:
         """Send a prompt to Groq and return the model's response."""
         try:
             response = httpx.post(
-                GROQ_CHAT_COMPLETIONS_URL,
-                headers={"Authorization": f"Bearer {self._config.api_key}"},
+                f"{self._config.base_url}/chat/completions",
+                headers={
+                    "Authorization": (
+                        f"Bearer {self._config.api_key.get_secret_value()}"
+                    )
+                },
                 json={
                     "model": self._config.model,
                     "messages": [{"role": "user", "content": prompt}],

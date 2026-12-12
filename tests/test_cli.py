@@ -40,7 +40,7 @@ def test_provider_receives_validated_configuration(
     main(["hello"], provider_factory=fake_provider_factory, environ=VALID_ENV)
 
     assert fake_provider.config is not None
-    assert fake_provider.config.api_key == "test-api-key"
+    assert fake_provider.config.api_key.get_secret_value() == "test-api-key"
     assert fake_provider.config.model == "test-model"
     assert fake_provider.config.timeout == 60.0
 
@@ -56,7 +56,7 @@ def test_cli_flags_override_environment(
     )
 
     assert fake_provider.config is not None
-    assert fake_provider.config.api_key == "cli-key"
+    assert fake_provider.config.api_key.get_secret_value() == "cli-key"
     assert fake_provider.config.model == "cli-model"
     assert fake_provider.config.timeout == 5.0
 
