@@ -12,8 +12,9 @@ from forge_agent.config import (
     load_config,
     load_env,
 )
-from forge_agent.providers import Provider
-from forge_agent.providers.groq import GroqProvider
+from forge_agent.messages import Message
+from forge_agent.providers import ModelRequest, Provider, ProviderError
+from forge_agent.providers.openai_compat import OpenAICompatibleProvider
 
 ProviderFactory = Callable[[ProviderConfig], Provider]
 
@@ -26,20 +27,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("prompt", nargs="*", help="Prompt to send to the model")
     parser.add_argument(
+        "--provider",
+        metavar="NAME",
+        help="Override FORGE_PROVIDER (provider preset name)",
+    )
+    parser.add_argument(
+        "--base-url",
+        metavar="URL",
+        help="Override FORGE_BASE_URL (OpenAI-compatible API root)",
+    )
+    parser.add_argument(
         "--api-key",
         metavar="KEY",
-        help="Override GROQ_API_KEY for this invocation",
+        help="Override the provider API key for this invocation",
     )
     parser.add_argument(
         "--model",
         metavar="MODEL",
-        help="Override GROQ_MODEL for this invocation",
+        help="Override the provider model for this invocation",
     )
     parser.add_argument(
         "--timeout",
         type=float,
         metavar="SECONDS",
-        help="Override GROQ_TIMEOUT for this invocation",
+        help="Override the provider request timeout for this invocation",
     )
     return parser
 
@@ -50,7 +61,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def _default_provider_factory(config: ProviderConfig) -> Provider:
-    return GroqProvider(config)
+    return OpenAICompatibleProvider(config)
 
 
 def _read_prompt(args: argparse.Namespace) -> str:
@@ -82,6 +93,8 @@ def main(
     try:
         config = load_config(
             environ=environ,
+            provider=args.provider,
+            base_url=args.base_url,
             api_key=args.api_key,
             model=args.model,
             timeout=args.timeout,
@@ -102,12 +115,20 @@ def main(
 
     factory = provider_factory or _default_provider_factory
     provider = factory(config.provider)
+    request = ModelRequest(
+        model=config.provider.model,
+        messages=[Message(role="user", content=prompt)],
+    )
 
     try:
-        response = provider.ask(prompt)
-    except RuntimeError as exc:
+        response = provider.generate(request)
+    except ProviderError as exc:
         print(f"forge: {exc}", file=sys.stderr)
         return 1
+    finally:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            close()
 
-    print(response)
+    print(response.message.content)
     return 0

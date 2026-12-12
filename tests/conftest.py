@@ -5,38 +5,27 @@ from collections.abc import Callable
 import pytest
 
 from forge_agent.config import ProviderConfig
+from forge_agent.providers.fake import FakeProvider
 
 
-class FakeProvider:
-    """Provider double that records prompts instead of making network calls."""
+class RecordingFakeProvider(FakeProvider):
+    """Fake provider that also records the configuration used to build it."""
 
-    def __init__(
-        self,
-        response: str = "fake response",
-        error: Exception | None = None,
-    ) -> None:
-        self.response = response
-        self.error = error
-        self.prompts: list[str] = []
+    def __init__(self) -> None:
+        super().__init__()
         self.config: ProviderConfig | None = None
-
-    def ask(self, prompt: str) -> str:
-        self.prompts.append(prompt)
-        if self.error is not None:
-            raise self.error
-        return self.response
 
 
 @pytest.fixture
-def fake_provider() -> FakeProvider:
-    return FakeProvider()
+def fake_provider() -> RecordingFakeProvider:
+    return RecordingFakeProvider()
 
 
 @pytest.fixture
 def fake_provider_factory(
-    fake_provider: FakeProvider,
-) -> Callable[[ProviderConfig], FakeProvider]:
-    def factory(config: ProviderConfig) -> FakeProvider:
+    fake_provider: RecordingFakeProvider,
+) -> Callable[[ProviderConfig], RecordingFakeProvider]:
+    def factory(config: ProviderConfig) -> RecordingFakeProvider:
         fake_provider.config = config
         return fake_provider
 
