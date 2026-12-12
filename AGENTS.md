@@ -14,16 +14,17 @@ interpreter when needed. Never commit `.env` or any real credentials.
 
 ## Commands
 
-| Task                  | Command                          |
-|-----------------------|----------------------------------|
-| Run the CLI           | `uv run forge "prompt"`          |
-| Run as a module       | `uv run python -m forge_agent`   |
-| Run tests             | `uv run pytest`                  |
-| Lint                  | `uv run ruff check .`            |
-| Auto-fix lint         | `uv run ruff check --fix .`      |
-| Format                | `uv run ruff format .`           |
-| Check formatting      | `uv run ruff format --check .`   |
-| Build                 | `uv build`                       |
+| Task                  | Command                                    |
+|-----------------------|--------------------------------------------|
+| Run the CLI           | `uv run forge "prompt"`                    |
+| Run as a module       | `uv run python -m forge_agent`             |
+| Run tests             | `uv run pytest`                            |
+| Run live smoke test   | `FORGE_LIVE_TESTS=1 uv run pytest -m live` |
+| Lint                  | `uv run ruff check .`                      |
+| Auto-fix lint         | `uv run ruff check --fix .`                |
+| Format                | `uv run ruff format .`                     |
+| Check formatting      | `uv run ruff format --check .`             |
+| Build                 | `uv build`                                 |
 
 Before handing off a change, run:
 
@@ -38,7 +39,8 @@ uv run pytest
 - Use conventional commits: `feat(scope): ...`, `fix(scope): ...`,
   `refactor(scope): ...`, `test: ...`, `docs: ...`, `ci: ...`, `chore: ...`.
 - Keep commits focused and make sure the repository is in a working state.
-- Add or update tests for behavior changes. Tests must not make network calls.
+- Add or update tests for behavior changes. Tests must not make network calls;
+  the only exception is the opt-in `live` marker.
 - Use type hints on public functions and keep lines compatible with Ruff's
   88-character limit.
 - Ruff targets Python 3.12; avoid syntax or standard-library APIs newer than
@@ -48,16 +50,25 @@ uv run pytest
 ## Architecture rules
 
 - `forge_agent.cli.main` is the composition root. It loads `.env` once, builds
-  validated configuration, creates a provider, and calls it.
-- `forge_agent.config` owns environment variable names, validation, defaults,
-  and precedence. Do not scatter `os.getenv` calls through the codebase.
-- Configuration precedence is: CLI override, environment, `.env`, default.
-- Providers implement the `Provider` protocol in `forge_agent.providers`:
-  `ask(prompt: str) -> str`.
-- Keep the core provider-agnostic. Provider response formats are normalized at
-  the provider boundary.
-- Provider construction is injected into `main`; tests use the fake provider in
-  `tests/conftest.py` instead of patching HTTP.
+  validated configuration, creates a provider, sends a normalized request, and
+  closes the provider.
+- `forge_agent.config` owns environment variable names, presets, validation,
+  defaults, and precedence. Do not scatter `os.getenv` calls through the
+  codebase.
+- Configuration precedence is: CLI override, environment, `.env`, preset or
+  built-in default.
+- `forge_agent.messages` owns the provider-neutral `Message` model.
+- Providers implement the protocol in `forge_agent.providers.base`:
+  `generate(request: ModelRequest) -> ModelResponse`.
+- `OpenAICompatibleProvider` owns HTTPX concerns and provider JSON shapes. The
+  CLI must not import `httpx` or parse provider-specific response JSON.
+- Groq is a configuration preset in `PROVIDER_PRESETS`, not a code-level
+  assumption in the adapter. Add new OpenAI-compatible providers as presets.
+- Provider failures use the typed error taxonomy. Preserve `status_code` and
+  `retry_after`; do not implement retries until M9.
+- API keys are `SecretStr` values and must not be logged or included in reprs.
+- Provider construction is injected into `main`; tests use
+  `providers/fake.py` and `httpx.MockTransport`.
 - Missing or blank credentials are configuration errors (exit code `2`).
   Provider and network failures are runtime errors (exit code `1`).
 - Do not import provider implementations from `config.py`.
@@ -71,20 +82,28 @@ src/forge_agent/
 ├── __main__.py
 ├── cli.py
 ├── config.py
+├── messages.py
 └── providers/
     ├── __init__.py
-    └── groq.py
+    ├── base.py
+    ├── fake.py
+    └── openai_compat.py
 tests/
 ├── conftest.py
 ├── test_cli.py
-└── test_config.py
+├── test_config.py
+├── test_fake_provider.py
+├── test_live_provider.py
+└── test_openai_compat.py
 ```
 
 ## Definition of done
 
 - `uv sync --locked` succeeds.
 - `uv run ruff check .` and `uv run ruff format --check .` pass.
-- `uv run pytest` passes.
+- `uv run pytest` passes offline.
+- `FORGE_LIVE_TESTS=1 uv run pytest -m live` passes when credentials are
+  available.
 - `uv build` succeeds.
 - README and `.env.example` still describe actual behavior.
 - No secrets or generated caches are tracked.
