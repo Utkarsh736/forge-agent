@@ -39,4 +39,3 @@ def ask_groq(prompt: str) -> str:
         return data["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("Groq returned an unexpected response.") from exc
-

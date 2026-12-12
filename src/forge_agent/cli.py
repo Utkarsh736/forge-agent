@@ -2,7 +2,9 @@ import argparse
 import sys
 
 from dotenv import load_dotenv
+
 from forge_agent.providers.groq import ask_groq
+
 
 def main() -> int:
     load_dotenv()
