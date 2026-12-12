@@ -8,6 +8,7 @@ from forge_agent.cli import main
 from forge_agent.config import ProviderConfig
 from forge_agent.messages import Message
 from forge_agent.providers.base import ProviderError
+from forge_agent.providers.fake import text_response
 
 from .conftest import RecordingFakeProvider
 
@@ -32,7 +33,8 @@ def test_prompt_is_joined_and_sent_to_provider(
     assert len(fake_provider.requests) == 1
     request = fake_provider.requests[0]
     assert request.model == "test-model"
-    assert request.messages == [Message(role="user", content="Hello, Forge")]
+    assert request.messages[0].role == "system"
+    assert request.messages[1:] == [Message(role="user", content="Hello, Forge")]
     captured = capsys.readouterr()
     assert captured.out == "fake response\n"
     assert captured.err == ""
@@ -95,7 +97,8 @@ def test_prompt_is_read_from_stdin_when_not_supplied(
     )
 
     assert exit_code == 0
-    assert fake_provider.requests[0].messages == [
+    assert fake_provider.requests[0].messages[0].role == "system"
+    assert fake_provider.requests[0].messages[1:] == [
         Message(role="user", content="from stdin")
     ]
 
@@ -151,4 +154,60 @@ def test_provider_failure_exits_with_error(
     assert exit_code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
+    assert captured.err == "forge: model unavailable\n"
+
+
+def test_chat_preserves_history_across_turns_and_resets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    fake_provider.responses.extend(
+        [text_response("first reply"), text_response("second reply")]
+    )
+    inputs = iter(["first prompt", "/reset", "second prompt", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(inputs))
+
+    exit_code = main(
+        ["chat"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 0
+    assert len(fake_provider.requests) == 2
+
+    first_turn = fake_provider.requests[0].messages
+    assert first_turn[0].role == "system"
+    assert first_turn[1:] == [Message(role="user", content="first prompt")]
+
+    second_turn = fake_provider.requests[1].messages
+    assert second_turn[0].role == "system"
+    assert second_turn[1:] == [Message(role="user", content="second prompt")]
+
+    captured = capsys.readouterr()
+    assert "first reply\n" in captured.out
+    assert "Conversation reset.\n" in captured.out
+    assert "second reply\n" in captured.out
+
+
+def test_chat_reports_provider_errors_without_exiting(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    fake_provider.responses.extend([ProviderError("model unavailable")])
+    inputs = iter(["first prompt", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(inputs))
+
+    exit_code = main(
+        ["chat"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
     assert captured.err == "forge: model unavailable\n"

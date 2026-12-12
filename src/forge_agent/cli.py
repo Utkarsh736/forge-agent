@@ -12,11 +12,15 @@ from forge_agent.config import (
     load_config,
     load_env,
 )
-from forge_agent.messages import Message
-from forge_agent.providers import ModelRequest, Provider, ProviderError
+from forge_agent.providers import Provider
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
+from forge_agent.runtime import AgentRuntime, SessionState, StopReason, TurnResult
 
 ProviderFactory = Callable[[ProviderConfig], Provider]
+
+CHAT_COMMAND = "chat"
+_EXIT_COMMANDS = frozenset({"/exit", "/quit"})
+_MAX_STEPS_MESSAGE = "forge: stopped after reaching the maximum number of steps."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,6 +30,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Send a prompt to the configured model provider.",
     )
     parser.add_argument("prompt", nargs="*", help="Prompt to send to the model")
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Start an interactive chat session",
+    )
     parser.add_argument(
         "--provider",
         metavar="NAME",
@@ -74,6 +83,88 @@ def _read_prompt(args: argparse.Namespace) -> str:
         return ""
 
 
+def _is_chat(args: argparse.Namespace) -> bool:
+    if args.chat:
+        return True
+
+    if args.prompt and args.prompt[0] == CHAT_COMMAND:
+        args.prompt = args.prompt[1:]
+        return True
+
+    return False
+
+
+def _report_turn(result: TurnResult) -> int:
+    """Print a one-shot turn result and return its process exit code."""
+    if result.stop_reason is StopReason.PROVIDER_ERROR:
+        print(f"forge: {result.error or 'provider request failed'}", file=sys.stderr)
+        return 1
+
+    if result.stop_reason is StopReason.CANCELLED:
+        print(file=sys.stderr)
+        return 130
+
+    if result.message is not None:
+        print(result.message.content)
+
+    if result.stop_reason is StopReason.MAX_STEPS:
+        print(_MAX_STEPS_MESSAGE, file=sys.stderr)
+        return 1
+
+    return 0
+
+
+def _run_chat(runtime: AgentRuntime) -> int:
+    """Run the interactive chat loop until the user exits or input ends."""
+    state = runtime.start_session()
+    print("Forge chat. Type /exit to quit or /reset to clear the conversation.")
+
+    while True:
+        try:
+            line = input("You: ")
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print()
+            return 130
+
+        text = line.strip()
+        if not text:
+            continue
+
+        command = text.lower()
+        if command in _EXIT_COMMANDS:
+            return 0
+        if command == "/reset":
+            runtime.reset(state)
+            print("Conversation reset.")
+            continue
+        if text.startswith("/"):
+            print(
+                f"forge: unknown command {text}. Use /exit or /reset.",
+                file=sys.stderr,
+            )
+            continue
+
+        result = runtime.run_turn(state, text)
+
+        if result.stop_reason is StopReason.PROVIDER_ERROR:
+            print(
+                f"forge: {result.error or 'provider request failed'}",
+                file=sys.stderr,
+            )
+            continue
+        if result.stop_reason is StopReason.CANCELLED:
+            print()
+            continue
+
+        if result.message is not None:
+            print(result.message.content)
+        if result.stop_reason is StopReason.MAX_STEPS:
+            print(_MAX_STEPS_MESSAGE, file=sys.stderr)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -86,6 +177,7 @@ def main(
     without network access or a developer's real environment.
     """
     args = parse_args(argv)
+    chat_mode = _is_chat(args)
 
     if environ is None:
         load_env()
@@ -103,32 +195,27 @@ def main(
         print(f"forge: {exc}", file=sys.stderr)
         return 2
 
-    try:
-        prompt = _read_prompt(args)
-    except KeyboardInterrupt:
-        print(file=sys.stderr)
-        return 130
-
-    if not prompt:
-        print("forge: enter a prompt.", file=sys.stderr)
-        return 2
-
     factory = provider_factory or _default_provider_factory
     provider = factory(config.provider)
-    request = ModelRequest(
-        model=config.provider.model,
-        messages=[Message(role="user", content=prompt)],
-    )
 
     try:
-        response = provider.generate(request)
-    except ProviderError as exc:
-        print(f"forge: {exc}", file=sys.stderr)
-        return 1
+        runtime = AgentRuntime(provider, config.provider.model)
+
+        if chat_mode:
+            return _run_chat(runtime)
+
+        try:
+            prompt = _read_prompt(args)
+        except KeyboardInterrupt:
+            print(file=sys.stderr)
+            return 130
+
+        if not prompt:
+            print("forge: enter a prompt.", file=sys.stderr)
+            return 2
+
+        return _report_turn(runtime.run_turn(SessionState(), prompt))
     finally:
         close = getattr(provider, "close", None)
         if callable(close):
             close()
-
-    print(response.message.content)
-    return 0
