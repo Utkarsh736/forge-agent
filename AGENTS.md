@@ -50,14 +50,17 @@ uv run pytest
 ## Architecture rules
 
 - `forge_agent.cli.main` is the composition root. It loads `.env` once, builds
-  validated configuration, creates a provider, sends a normalized request, and
-  closes the provider.
+  validated configuration, creates a provider, runs one turn or the chat loop
+  through `AgentRuntime`, and closes the provider.
 - `forge_agent.config` owns environment variable names, presets, validation,
   defaults, and precedence. Do not scatter `os.getenv` calls through the
   codebase.
 - Configuration precedence is: CLI override, environment, `.env`, preset or
   built-in default.
 - `forge_agent.messages` owns the provider-neutral `Message` model.
+- `forge_agent.runtime` owns conversation state, event emission, the
+  environment-aware system prompt, and the model-step loop. `AgentRuntime` owns
+  dependencies; callers own and pass a `SessionState`.
 - Providers implement the protocol in `forge_agent.providers.base`:
   `generate(request: ModelRequest) -> ModelResponse`.
 - `OpenAICompatibleProvider` owns HTTPX concerns and provider JSON shapes. The
@@ -65,7 +68,7 @@ uv run pytest
 - Groq is a configuration preset in `PROVIDER_PRESETS`, not a code-level
   assumption in the adapter. Add new OpenAI-compatible providers as presets.
 - Provider failures use the typed error taxonomy. Preserve `status_code` and
-  `retry_after`; do not implement retries until M9.
+  `retry_after`; do not implement retries until a retry layer is added.
 - API keys are `SecretStr` values and must not be logged or included in reprs.
 - Provider construction is injected into `main`; tests use
   `providers/fake.py` and `httpx.MockTransport`.
@@ -83,18 +86,26 @@ src/forge_agent/
 ├── cli.py
 ├── config.py
 ├── messages.py
-└── providers/
+├── providers/
+│   ├── __init__.py
+│   ├── base.py
+│   ├── fake.py
+│   └── openai_compat.py
+└── runtime/
     ├── __init__.py
-    ├── base.py
-    ├── fake.py
-    └── openai_compat.py
+    ├── agent.py
+    ├── events.py
+    ├── loop.py
+    ├── prompts.py
+    └── state.py
 tests/
 ├── conftest.py
 ├── test_cli.py
 ├── test_config.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
-└── test_openai_compat.py
+├── test_openai_compat.py
+└── test_runtime.py
 ```
 
 ## Definition of done
