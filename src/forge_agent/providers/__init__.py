@@ -1,16 +1,27 @@
-"""Model provider implementations and their shared interface."""
+"""Provider contracts shared by all model backends."""
 
-from __future__ import annotations
+from forge_agent.providers.base import (
+    ModelRequest,
+    ModelResponse,
+    Provider,
+    ProviderAuthError,
+    ProviderConnectionError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    Usage,
+)
 
-from typing import Protocol
-
-
-class Provider(Protocol):
-    """Minimal interface implemented by model providers."""
-
-    def ask(self, prompt: str) -> str:
-        """Return the model response for a single prompt."""
-        ...
-
-
-__all__ = ["Provider"]
+__all__ = [
+    "ModelRequest",
+    "ModelResponse",
+    "Provider",
+    "ProviderAuthError",
+    "ProviderConnectionError",
+    "ProviderError",
+    "ProviderRateLimitError",
+    "ProviderResponseError",
+    "ProviderTimeoutError",
+    "Usage",
+]
