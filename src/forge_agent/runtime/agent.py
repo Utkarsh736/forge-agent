@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from forge_agent.runtime.events import (
 from forge_agent.runtime.loop import StopReason, TurnResult, run_model_loop
 from forge_agent.runtime.prompts import build_system_prompt
 from forge_agent.runtime.state import SessionState
+from forge_agent.tools import Tool, ToolRegistry, ensure_registry
 
 DEFAULT_MAX_STEPS = 8
 
@@ -41,6 +44,8 @@ class AgentRuntime:
         today: date | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: ToolRegistry | Iterable[Tool] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         if max_steps < 0:
             raise ValueError("max_steps must be zero or greater")
@@ -60,6 +65,8 @@ class AgentRuntime:
         )
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.tools = ensure_registry(tools)
+        self.cancel_event = cancel_event
 
     def start_session(self) -> SessionState:
         """Create a session with the system prompt already in place."""
@@ -84,8 +91,18 @@ class AgentRuntime:
         state.messages.insert(0, Message(role="system", content=self.system_prompt))
         return True
 
-    def run_turn(self, state: SessionState, user_text: str) -> TurnResult:
-        """Append a user message and run the model loop for one turn."""
+    def run_turn(
+        self,
+        state: SessionState,
+        user_text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> TurnResult:
+        """Append a user message and run the model loop for one turn.
+
+        ``cancel_event`` overrides the runtime's event for this turn when
+        given; setting it asks the loop and any running tool to stop.
+        """
         text = user_text.strip()
         if not text:
             raise ValueError("user_text must not be blank")
@@ -104,6 +121,10 @@ class AgentRuntime:
             event_sink=self.event_sink,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
+            tools=self.tools,
+            cancel_event=cancel_event
+            if cancel_event is not None
+            else self.cancel_event,
         )
 
     @property
