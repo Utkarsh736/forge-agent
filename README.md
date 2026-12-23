@@ -15,8 +15,9 @@ an in-memory fake provider. The agent runtime keeps conversation history,
 injects an environment-aware system prompt, emits events, and supports both
 one-shot prompts and an interactive chat loop. It can also run model-requested
 tools through a registry and feed the results back to the model, though no
-built-in tools ship yet. Persistence and context compaction are not
-implemented yet.
+built-in tools ship yet. Chat sessions persist locally and can be resumed,
+listed, and reset across runs, and long histories are compacted against a
+configurable token budget. See [Local workflow](#local-workflow).
 
 ## Requirements
 
@@ -48,7 +49,8 @@ clear the current conversation.
 Configuration is loaded once at the CLI composition root. Values are resolved
 in this order:
 
-1. CLI flags (`--provider`, `--base-url`, `--api-key`, `--model`, `--timeout`)
+1. CLI flags (`--provider`, `--base-url`, `--api-key`, `--model`, `--timeout`,
+   `--max-steps`, `--max-context-tokens`, `--reserve-tokens`, `--sessions-dir`)
 2. Exported environment variables
 3. Values in `.env`
 4. Preset or built-in defaults
@@ -60,6 +62,10 @@ in this order:
 | `GROQ_API_KEY`   | Yes      | —       | API key for the `groq` preset            |
 | `GROQ_MODEL`     | Yes      | —       | Model identifier for the `groq` preset   |
 | `GROQ_TIMEOUT`   | No       | `60`    | Request timeout in seconds               |
+| `FORGE_SESSIONS_DIR` | No | XDG default | Directory holding persistent sessions |
+| `FORGE_MAX_STEPS` | No      | `8`     | Model steps allowed per turn             |
+| `FORGE_MAX_CONTEXT_TOKENS` | No | unset (unlimited) | Estimated context budget |
+| `FORGE_RESERVE_TOKENS` | No | `0`     | Tokens held back from the context budget for the reply |
 
 `FORGE_BASE_URL` should be the API root without `/chat/completions`; Forge adds
 the chat-completions path. Groq is a preset in `config.py`, not a special case
@@ -84,7 +90,7 @@ Missing or blank credentials produce a clear error and a non-zero exit code.
 | `uv build`                             | Build source and wheel distributions |
 
 Exit codes: `0` success, `1` provider or network failure, `2` configuration or
-usage error.
+usage error. Interrupted turns exit `130`.
 
 ## Provider layer
 
@@ -127,7 +133,24 @@ not the `finish_reason` string, that keeps the loop going:
 | `cancelled`      | The turn was interrupted (or the cancel event was set) |
 
 Runtime events are emitted to an `EventSink`. The default in-memory sink records
-turn, request, response, tool-call, and completion events.
+turn, request, response, tool-call, compaction, and completion events. The CLI
+uses a stderr sink that reports tool runs/failures and compaction while
+keeping stdout reserved for model output, so one-shot answers stay clean.
+
+### Context budgeting and compaction
+
+Token counts are estimates (about four characters per token); no provider
+tokenizer is assumed. With `FORGE_MAX_CONTEXT_TOKENS` (or
+`--max-context-tokens`) set, the history is compacted before each model
+request once it exceeds the budget minus `FORGE_RESERVE_TOKENS`: leading
+system messages and the most recent messages are kept, the middle is
+replaced by one summary message, and a tool call is never separated from
+its result. The default summarizer is deterministic and extractive; a
+custom one can be passed to `AgentRuntime(summarizer=...)`, and a failing
+summarizer falls back to the extractive summary instead of failing the turn.
+Budgets are soft at the edges — a single message larger than the budget is
+kept rather than truncated. Step budgets (`--max-steps`) work the same way
+per turn.
 
 ### Tools
 
@@ -155,6 +178,31 @@ cancellation (a set cancel event, `KeyboardInterrupt`, or a tool raising
 The CLI registers no built-in tools yet; `TurnResult.tool_results` carries
 every result recorded during a turn for callers that do.
 
+## Local workflow
+
+Sessions persist as one JSON file per session in the sessions directory
+(`$XDG_DATA_HOME/forge/sessions`, or `~/.local/share/forge/sessions`;
+override with `--sessions-dir` or `FORGE_SESSIONS_DIR`). Saves are atomic,
+and a corrupt session file is reported on load and skipped when listing
+rather than silently overwritten.
+
+```bash
+uv run forge chat                              # new persistent session (id printed)
+uv run forge chat --session my-feature         # resume or create "my-feature"
+uv run forge chat --continue                   # resume the most recent session
+uv run forge --session my-feature "next step"  # one-shot turn in a stored session
+uv run forge --list-sessions                   # list sessions (no API key needed)
+uv run forge --reset-session my-feature        # delete a stored session
+```
+
+Chat always persists: every turn is saved before its outcome is reported,
+including provider failures, interruptions, and step-limit stops, and
+`/reset` inside chat clears the current session's history in place (keeping
+its id). A one-shot prompt without `--session`/`--continue` stays ephemeral
+and writes nothing. Listing and resetting sessions work without provider
+credentials. Session ids from the CLI are validated so they cannot escape
+the sessions directory.
+
 ## Project structure
 
 ```text
@@ -165,6 +213,7 @@ src/forge_agent/
 ├── config.py          # Pydantic config, presets, env loading
 ├── messages.py        # Normalized messages, tool calls, and tool definitions
 ├── tools.py           # Tool interface, registry, and result lifecycle
+├── sessions.py        # Persistent local sessions (JSON store)
 ├── providers/
 │   ├── __init__.py    # Shared provider exports
 │   ├── base.py        # Provider protocol, models, error taxonomy
@@ -173,6 +222,7 @@ src/forge_agent/
 └── runtime/
     ├── __init__.py    # Runtime exports
     ├── agent.py       # AgentRuntime and turn orchestration
+    ├── context.py     # Token estimates, budgets, and compaction
     ├── events.py      # Event types and sinks
     ├── loop.py        # Model-step loop and stop reasons
     ├── prompts.py     # Environment-aware system prompt
@@ -183,9 +233,11 @@ tests/
 ├── test_config.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
+├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py
 ├── test_runtime.py
+├── test_sessions.py
 └── test_tools.py
 ```
 
