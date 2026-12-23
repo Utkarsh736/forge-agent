@@ -16,6 +16,8 @@ class EventType(StrEnum):
     TURN_STARTED = "turn_started"
     MODEL_REQUEST = "model_request"
     MODEL_RESPONSE = "model_response"
+    TOOL_CALL_REQUESTED = "tool_call_requested"
+    TOOL_CALL_COMPLETED = "tool_call_completed"
     TURN_COMPLETED = "turn_completed"
 
 
@@ -35,6 +37,9 @@ class AgentEvent:
     message: Message | None = None
     stop_reason: str | None = None
     error: str | None = None
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    tool_status: str | None = None
 
     @property
     def kind(self) -> EventType:

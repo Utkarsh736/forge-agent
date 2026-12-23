@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import threading
+from collections.abc import Iterable, Mapping
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall
 from forge_agent.providers.base import (
     ModelRequest,
     ModelResponse,
     ProviderError,
     ProviderRateLimitError,
 )
-from forge_agent.providers.fake import FakeProvider, text_response
+from forge_agent.providers.fake import (
+    FakeProvider,
+    text_response,
+    tool_call_response,
+)
 from forge_agent.runtime import (
     AgentRuntime,
     EventType,
@@ -20,6 +27,22 @@ from forge_agent.runtime import (
     SessionState,
     StopReason,
 )
+from forge_agent.tools import (
+    FunctionTool,
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResultStatus,
+)
+
+
+def echo_tool(seen: list[Mapping[str, Any]] | None = None) -> FunctionTool:
+    def run(arguments: Mapping[str, Any]) -> str:
+        if seen is not None:
+            seen.append(arguments)
+        return str(arguments.get("text", ""))
+
+    return FunctionTool("echo", run)
 
 
 def make_runtime(
@@ -27,6 +50,8 @@ def make_runtime(
     *,
     max_steps: int = 8,
     event_sink: InMemoryEventSink | None = None,
+    tools: ToolRegistry | Iterable[Tool] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> AgentRuntime:
     return AgentRuntime(
         provider,
@@ -34,6 +59,8 @@ def make_runtime(
         max_steps=max_steps,
         event_sink=event_sink,
         system_prompt="test system prompt",
+        tools=tools,
+        cancel_event=cancel_event,
     )
 
 
@@ -125,25 +152,46 @@ def test_provider_failure_returns_error_result_and_keeps_user_message() -> None:
 def test_max_steps_stops_the_loop_and_reports_the_last_response() -> None:
     provider = FakeProvider(
         [
-            text_response("step one", finish_reason="tool_calls"),
-            text_response("step two", finish_reason="tool_calls"),
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments='{"text": "one"}')]
+            ),
+            tool_call_response(
+                [ToolCall(id="call-2", name="echo", arguments='{"text": "two"}')]
+            ),
         ]
     )
-    runtime = make_runtime(provider, max_steps=2)
+    runtime = make_runtime(provider, max_steps=2, tools=ToolRegistry([echo_tool()]))
     state = SessionState()
 
     result = runtime.run_turn(state, "keep going")
 
     assert result.stop_reason is StopReason.MAX_STEPS
     assert result.steps == 2
-    assert result.content == "step two"
+    assert result.content == ""
     assert len(provider.requests) == 2
+    # Each step's tool call is answered before stopping, so history never
+    # ends on an unanswered tool call.
     assert [message.role for message in state.messages] == [
         "system",
         "user",
         "assistant",
+        "tool",
         "assistant",
+        "tool",
     ]
+    assert [r.content for r in result.tool_results] == ["one", "two"]
+
+
+def test_tool_calls_finish_reason_without_calls_completes() -> None:
+    provider = FakeProvider([text_response("done", finish_reason="tool_calls")])
+    runtime = make_runtime(provider)
+    state = SessionState()
+
+    result = runtime.run_turn(state, "hello")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "done"
+    assert result.steps == 1
 
 
 def test_zero_max_steps_stops_before_calling_the_provider() -> None:
@@ -206,3 +254,286 @@ def test_provider_error_is_not_raised() -> None:
     result = runtime.run_turn(SessionState(), "hello")
 
     assert isinstance(result.error, ProviderError)
+
+
+def test_tool_call_runs_tool_and_model_answers_with_result() -> None:
+    seen: list[Mapping[str, Any]] = []
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}')]
+            ),
+            text_response("you said hi"),
+        ]
+    )
+    sink = InMemoryEventSink()
+    runtime = make_runtime(
+        provider, event_sink=sink, tools=ToolRegistry([echo_tool(seen)])
+    )
+    state = SessionState()
+
+    result = runtime.run_turn(state, "echo hi")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "you said hi"
+    assert result.steps == 2
+    assert seen == [{"text": "hi"}]
+    assert [r.status for r in result.tool_results] == [ToolResultStatus.SUCCESS]
+    # The second request advertises the tool and shows the model the result.
+    assert provider.requests[0].tools == (echo_tool().definition,)
+    assert provider.requests[1].messages[-1] == Message(
+        role="tool", content="hi", name="echo", tool_call_id="call-1"
+    )
+    assert [message.role for message in state.messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert [event.type for event in sink.events] == [
+        EventType.TURN_STARTED,
+        EventType.MODEL_REQUEST,
+        EventType.MODEL_RESPONSE,
+        EventType.TOOL_CALL_REQUESTED,
+        EventType.TOOL_CALL_COMPLETED,
+        EventType.MODEL_REQUEST,
+        EventType.MODEL_RESPONSE,
+        EventType.TURN_COMPLETED,
+    ]
+    tool_events = [e for e in sink.events if e.tool_name == "echo"]
+    assert [(e.tool_call_id, e.tool_status) for e in tool_events] == [
+        ("call-1", None),
+        ("call-1", "success"),
+    ]
+
+
+def test_multiple_tool_calls_run_in_order() -> None:
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [
+                    ToolCall(id="call-1", name="echo", arguments='{"text": "a"}'),
+                    ToolCall(id="call-2", name="echo", arguments='{"text": "b"}'),
+                ]
+            ),
+            text_response("done"),
+        ]
+    )
+    runtime = make_runtime(provider, tools=ToolRegistry([echo_tool()]))
+    state = SessionState()
+
+    result = runtime.run_turn(state, "echo both")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert [r.content for r in result.tool_results] == ["a", "b"]
+    tool_messages = [m for m in state.messages if m.role == "tool"]
+    assert [(m.tool_call_id, m.content) for m in tool_messages] == [
+        ("call-1", "a"),
+        ("call-2", "b"),
+    ]
+
+
+def test_unknown_tool_result_is_fed_back_to_the_model() -> None:
+    provider = FakeProvider(
+        [
+            tool_call_response([ToolCall(id="call-1", name="missing", arguments="{}")]),
+            text_response("sorry, no such tool"),
+        ]
+    )
+    runtime = make_runtime(provider, tools=ToolRegistry([echo_tool()]))
+    state = SessionState()
+
+    result = runtime.run_turn(state, "use the missing tool")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.tool_results[0].is_error
+    assert provider.requests[1].messages[-1].content == "Unknown tool 'missing'."
+
+
+def test_tool_failure_is_fed_back_then_model_recovers() -> None:
+    def failing(_args: Mapping[str, Any]) -> str:
+        raise RuntimeError("disk gone")
+
+    provider = FakeProvider(
+        [
+            tool_call_response([ToolCall(id="call-1", name="boom", arguments="{}")]),
+            text_response("recovered"),
+        ]
+    )
+    runtime = make_runtime(provider, tools=[FunctionTool("boom", failing)])
+    state = SessionState()
+
+    result = runtime.run_turn(state, "boom")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "recovered"
+    assert result.tool_results[0].error == "Tool 'boom' failed: disk gone"
+
+
+def test_invalid_tool_arguments_do_not_run_the_tool() -> None:
+    seen: list[Mapping[str, Any]] = []
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments="not json")]
+            ),
+            text_response("fixed"),
+        ]
+    )
+    runtime = make_runtime(provider, tools=ToolRegistry([echo_tool(seen)]))
+
+    result = runtime.run_turn(SessionState(), "echo")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert seen == []
+    assert result.tool_results[0].is_error
+
+
+def test_provider_error_after_a_tool_step_keeps_tool_history() -> None:
+    error = ProviderError("down")
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}')]
+            ),
+            error,
+        ]
+    )
+    runtime = make_runtime(provider, tools=ToolRegistry([echo_tool()]))
+    state = SessionState()
+
+    result = runtime.run_turn(state, "echo hi")
+
+    assert result.stop_reason is StopReason.PROVIDER_ERROR
+    assert result.error is error
+    assert [r.content for r in result.tool_results] == ["hi"]
+    assert state.messages[-1].role == "tool"
+
+
+def test_set_cancel_event_before_tool_call_skips_all_pending_calls() -> None:
+    seen: list[Mapping[str, Any]] = []
+    cancel_event = threading.Event()
+
+    class CancellingProvider(FakeProvider):
+        def generate(self, request: ModelRequest) -> ModelResponse:
+            cancel_event.set()
+            return super().generate(request)
+
+    provider = CancellingProvider(
+        [
+            tool_call_response(
+                [
+                    ToolCall(id="call-1", name="echo", arguments='{"text": "a"}'),
+                    ToolCall(id="call-2", name="echo", arguments='{"text": "b"}'),
+                ]
+            ),
+            text_response("never reached"),
+        ]
+    )
+    runtime = make_runtime(
+        provider, tools=ToolRegistry([echo_tool(seen)]), cancel_event=cancel_event
+    )
+    state = SessionState()
+
+    result = runtime.run_turn(state, "echo both")
+
+    assert result.stop_reason is StopReason.CANCELLED
+    assert seen == []
+    assert [r.status for r in result.tool_results] == [
+        ToolResultStatus.CANCELLED,
+        ToolResultStatus.CANCELLED,
+    ]
+    assert len(provider.requests) == 1
+    assert [m.role for m in state.messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+    ]
+
+
+def test_tool_interrupt_cancels_turn_and_answers_remaining_calls() -> None:
+    seen: list[Mapping[str, Any]] = []
+
+    def interrupting(arguments: Mapping[str, Any]) -> str:
+        seen.append(arguments)
+        raise KeyboardInterrupt
+
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [
+                    ToolCall(id="call-1", name="echo", arguments='{"text": "a"}'),
+                    ToolCall(id="call-2", name="echo", arguments='{"text": "b"}'),
+                ]
+            ),
+            text_response("never reached"),
+        ]
+    )
+    runtime = make_runtime(
+        provider, tools=ToolRegistry([FunctionTool("echo", interrupting)])
+    )
+    state = SessionState()
+
+    result = runtime.run_turn(state, "echo both")
+
+    assert result.stop_reason is StopReason.CANCELLED
+    assert len(seen) == 1
+    assert [r.is_cancelled for r in result.tool_results] == [True, True]
+    assert len(provider.requests) == 1
+
+
+def test_cancel_event_set_before_first_step_stops_without_a_request() -> None:
+    cancel_event = threading.Event()
+    cancel_event.set()
+    provider = FakeProvider()
+    runtime = make_runtime(provider, cancel_event=cancel_event)
+
+    result = runtime.run_turn(SessionState(), "hello")
+
+    assert result.stop_reason is StopReason.CANCELLED
+    assert result.steps == 0
+    assert provider.requests == []
+
+
+def test_no_tools_registered_means_no_tools_offered_and_calls_error() -> None:
+    provider = FakeProvider(
+        [
+            tool_call_response([ToolCall(id="call-1", name="echo", arguments="{}")]),
+            text_response("no tools here"),
+        ]
+    )
+    runtime = make_runtime(provider)
+
+    result = runtime.run_turn(SessionState(), "echo")
+
+    assert provider.requests[0].tools == ()
+    assert result.tool_results[0].error == "Unknown tool 'echo'."
+    assert result.content == "no tools here"
+
+
+def test_tool_context_is_visible_to_tools() -> None:
+    contexts: list[ToolContext | None] = []
+
+    class RecordingTool:
+        definition = echo_tool().definition
+
+        def execute(
+            self, arguments: Mapping[str, Any], context: ToolContext | None = None
+        ) -> str:
+            contexts.append(context)
+            return "ok"
+
+    provider = FakeProvider(
+        [
+            tool_call_response([ToolCall(id="call-1", name="echo", arguments="{}")]),
+            text_response("done"),
+        ]
+    )
+    runtime = make_runtime(provider, tools=ToolRegistry([RecordingTool()]))
+
+    runtime.run_turn(SessionState(), "echo")
+
+    assert contexts == [ToolContext()]

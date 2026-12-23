@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall, ToolDefinition
 
 
 class ProviderError(RuntimeError):
@@ -75,6 +75,7 @@ class ModelRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     temperature: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
+    tools: tuple[ToolDefinition, ...] = ()
 
 
 class ModelResponse(BaseModel):
@@ -86,6 +87,11 @@ class ModelResponse(BaseModel):
     finish_reason: str | None = None
     usage: Usage | None = None
     raw: dict[str, Any] | None = Field(default=None, repr=False)
+
+    @property
+    def tool_calls(self) -> tuple[ToolCall, ...]:
+        """Tool calls on the assistant message, if the model requested any."""
+        return self.message.tool_calls
 
 
 class Provider(Protocol):

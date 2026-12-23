@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall
 from forge_agent.providers.base import ModelRequest, ProviderRateLimitError, Usage
-from forge_agent.providers.fake import FakeProvider, text_response
+from forge_agent.providers.fake import FakeProvider, text_response, tool_call_response
 
 
 def make_request(text: str = "hello") -> ModelRequest:
@@ -47,3 +47,14 @@ def test_fake_provider_can_raise_scripted_errors() -> None:
 
     assert exc_info.value is error
     assert provider.requests == [request]
+
+
+def test_tool_call_response_preserves_calls() -> None:
+    call = ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}')
+
+    response = tool_call_response([call], content="checking")
+
+    assert response.message.role == "assistant"
+    assert response.message.content == "checking"
+    assert response.tool_calls == (call,)
+    assert response.finish_reason == "tool_calls"

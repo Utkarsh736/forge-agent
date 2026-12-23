@@ -76,6 +76,10 @@ uv run pytest
   Provider and network failures are runtime errors (exit code `1`).
 - Do not import provider implementations from `config.py`.
 - Treat model output as untrusted once tools are introduced.
+- `forge_agent.tools` owns the tool interface, registry, and result
+  lifecycle. The registry validates tool-call arguments and turns tool
+  failures into error results; the runtime loop records one tool result per
+  call and defines when a turn ends (see `runtime/loop.py`).
 
 ## Layout
 
@@ -86,6 +90,7 @@ src/forge_agent/
 ├── cli.py
 ├── config.py
 ├── messages.py
+├── tools.py
 ├── providers/
 │   ├── __init__.py
 │   ├── base.py
@@ -104,8 +109,10 @@ tests/
 ├── test_config.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
+├── test_messages.py
 ├── test_openai_compat.py
-└── test_runtime.py
+├── test_runtime.py
+└── test_tools.py
 ```
 
 ## Definition of done

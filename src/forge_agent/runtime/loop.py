@@ -1,11 +1,33 @@
-"""The model-step loop and the reasons a turn can stop."""
+"""The model-step loop, tool execution, and the reasons a turn can stop.
+
+A turn ends when exactly one of these holds:
+
+- ``completed``: the provider returned an assistant response with no tool
+  calls. Presence of tool calls, not the ``finish_reason`` string, decides
+  this -- a stray ``tool_calls`` finish reason with no calls has nothing
+  left to run and completes.
+- ``max_steps``: the model-step budget ran out while tool calls were still
+  pending. Results for the last step's calls are recorded first, so the
+  history never ends on an unanswered tool call.
+- ``provider_error``: the provider raised a :class:`ProviderError`.
+- ``cancelled``: execution was interrupted (``KeyboardInterrupt``), a tool
+  reported cancellation, or the cancel event was set before a model step
+  or tool call. Pending calls get cancelled tool results and no further
+  model step runs.
+
+Tool failures are not turn-ending: unknown tools, invalid arguments, and
+tools that raise produce error tool results that are fed back to the model
+on the next step, subject to the step budget.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from enum import StrEnum
 
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall
 from forge_agent.providers.base import (
     ModelRequest,
     ModelResponse,
@@ -14,8 +36,13 @@ from forge_agent.providers.base import (
 )
 from forge_agent.runtime.events import AgentEvent, EventSink, EventType
 from forge_agent.runtime.state import SessionState
-
-_FOLLOW_UP_FINISH_REASONS = frozenset({"tool_calls", "function_call"})
+from forge_agent.tools import (
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+    ensure_registry,
+)
 
 
 class StopReason(StrEnum):
@@ -31,14 +58,16 @@ class StopReason(StrEnum):
 class TurnResult:
     """Outcome of one user turn.
 
-    ``response`` contains the final provider response when one was received.
-    Convenience properties expose the assistant message and its text.
+    ``response`` contains the final provider response when one was received,
+    and ``tool_results`` every tool result recorded during the turn, in the
+    order the calls were made.
     """
 
     stop_reason: StopReason
     response: ModelResponse | None = None
     error: ProviderError | None = None
     steps: int = 0
+    tool_results: tuple[ToolResult, ...] = field(default_factory=tuple)
 
     @property
     def message(self) -> Message | None:
@@ -68,32 +97,39 @@ def run_model_loop(
     event_sink: EventSink,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    tools: ToolRegistry | Iterable[Tool] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> TurnResult:
-    """Run model steps until the turn completes or a stop condition is met.
-
-    Tool execution is not part of the runtime yet. A response that reports
-    ``tool_calls`` still asks for another model step, which lets the loop and
-    its step limit be exercised before the tool layer exists.
-    """
+    """Run model steps (and any tools they request) until the turn ends."""
     if max_steps < 0:
         raise ValueError("max_steps must be zero or greater")
 
+    registry = ensure_registry(tools)
+    context = ToolContext(cancel_event=cancel_event)
+
     if max_steps == 0:
-        return _finish(
-            event_sink,
-            stop_reason=StopReason.MAX_STEPS,
-            steps=0,
-        )
+        return _finish(event_sink, stop_reason=StopReason.MAX_STEPS, steps=0)
 
     last_response: ModelResponse | None = None
+    all_results: list[ToolResult] = []
 
     for step in range(1, max_steps + 1):
+        if context.cancelled:
+            return _finish(
+                event_sink,
+                stop_reason=StopReason.CANCELLED,
+                steps=step - 1,
+                response=last_response,
+                tool_results=all_results,
+            )
+
         event_sink.emit(AgentEvent(type=EventType.MODEL_REQUEST, step=step))
         request = ModelRequest(
             model=model,
             messages=list(state.messages),
             temperature=temperature,
             max_tokens=max_tokens,
+            tools=registry.definitions(),
         )
 
         try:
@@ -104,12 +140,14 @@ def run_model_loop(
                 stop_reason=StopReason.PROVIDER_ERROR,
                 steps=step,
                 error=exc,
+                tool_results=all_results,
             )
         except KeyboardInterrupt:
             return _finish(
                 event_sink,
                 stop_reason=StopReason.CANCELLED,
                 steps=step,
+                tool_results=all_results,
             )
 
         state.append(response.message)
@@ -122,12 +160,42 @@ def run_model_loop(
             )
         )
 
-        if not _requests_follow_up(response):
+        calls = response.tool_calls
+        if not calls:
             return _finish(
                 event_sink,
                 stop_reason=StopReason.COMPLETED,
                 steps=step,
                 response=response,
+                tool_results=all_results,
+            )
+
+        results, cancelled = _execute_tool_calls(
+            calls,
+            registry=registry,
+            context=context,
+            event_sink=event_sink,
+            state=state,
+            step=step,
+        )
+        all_results.extend(results)
+
+        if cancelled:
+            return _finish(
+                event_sink,
+                stop_reason=StopReason.CANCELLED,
+                steps=step,
+                response=response,
+                tool_results=all_results,
+            )
+
+        if step == max_steps:
+            return _finish(
+                event_sink,
+                stop_reason=StopReason.MAX_STEPS,
+                steps=step,
+                response=response,
+                tool_results=all_results,
             )
 
     return _finish(
@@ -135,11 +203,59 @@ def run_model_loop(
         stop_reason=StopReason.MAX_STEPS,
         steps=max_steps,
         response=last_response,
+        tool_results=all_results,
     )
 
 
-def _requests_follow_up(response: ModelResponse) -> bool:
-    return response.finish_reason in _FOLLOW_UP_FINISH_REASONS
+def _execute_tool_calls(
+    calls: tuple[ToolCall, ...],
+    *,
+    registry: ToolRegistry,
+    context: ToolContext,
+    event_sink: EventSink,
+    state: SessionState,
+    step: int,
+) -> tuple[list[ToolResult], bool]:
+    """Run each call in order, recording one tool message per call.
+
+    Once a call is cancelled, the remaining calls are answered with
+    cancelled results without running their tools.
+    """
+    results: list[ToolResult] = []
+    cancelled = False
+
+    for call in calls:
+        event_sink.emit(
+            AgentEvent(
+                type=EventType.TOOL_CALL_REQUESTED,
+                step=step,
+                tool_call_id=call.id,
+                tool_name=call.name,
+            )
+        )
+
+        if cancelled:
+            result = ToolResult.cancelled(call)
+        else:
+            result = registry.execute(call, context=context)
+
+        state.append(result.to_message())
+        results.append(result)
+        if result.is_cancelled:
+            cancelled = True
+
+        event_sink.emit(
+            AgentEvent(
+                type=EventType.TOOL_CALL_COMPLETED,
+                step=step,
+                tool_call_id=call.id,
+                tool_name=call.name,
+                tool_status=result.status.value,
+                error=result.error,
+            )
+        )
+
+    return results, cancelled
 
 
 def _finish(
@@ -149,7 +265,9 @@ def _finish(
     steps: int,
     response: ModelResponse | None = None,
     error: ProviderError | None = None,
+    tool_results: Iterable[ToolResult] = (),
 ) -> TurnResult:
+    results = tuple(tool_results)
     event_sink.emit(
         AgentEvent(
             type=EventType.TURN_COMPLETED,
@@ -164,6 +282,7 @@ def _finish(
         response=response,
         error=error,
         steps=steps,
+        tool_results=results,
     )
 
 
