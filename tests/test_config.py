@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from forge_agent.config import (
+    DEFAULT_MAX_STEPS,
     DEFAULT_TIMEOUT,
     PROVIDER_PRESETS,
     ConfigError,
+    default_sessions_dir,
     load_config,
+    resolve_sessions_dir,
 )
 
 VALID_ENV = {
@@ -100,6 +105,88 @@ def test_blank_model_is_rejected() -> None:
 def test_invalid_timeout_is_rejected(timeout: str) -> None:
     with pytest.raises(ConfigError, match="GROQ_TIMEOUT must be"):
         load_config(environ={**VALID_ENV, "GROQ_TIMEOUT": timeout})
+
+
+def test_budget_defaults() -> None:
+    config = load_config(environ=VALID_ENV)
+
+    assert config.max_steps == DEFAULT_MAX_STEPS
+    assert config.max_context_tokens is None
+    assert config.reserve_tokens == 0
+    assert config.sessions_dir == default_sessions_dir(VALID_ENV)
+
+
+def test_budget_environment_values_are_parsed() -> None:
+    config = load_config(
+        environ={
+            **VALID_ENV,
+            "FORGE_MAX_STEPS": "3",
+            "FORGE_MAX_CONTEXT_TOKENS": "8000",
+            "FORGE_RESERVE_TOKENS": "500",
+            "FORGE_SESSIONS_DIR": "/tmp/forge-sessions",
+        }
+    )
+
+    assert config.max_steps == 3
+    assert config.max_context_tokens == 8000
+    assert config.reserve_tokens == 500
+    assert str(config.sessions_dir) == "/tmp/forge-sessions"
+
+
+def test_budget_cli_values_override_environment() -> None:
+    config = load_config(
+        environ={**VALID_ENV, "FORGE_MAX_STEPS": "3", "FORGE_SESSIONS_DIR": "/tmp/env"},
+        max_steps=12,
+        max_context_tokens="4000",
+        sessions_dir="/tmp/cli",
+    )
+
+    assert config.max_steps == 12
+    assert config.max_context_tokens == 4000
+    assert str(config.sessions_dir) == "/tmp/cli"
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"FORGE_MAX_STEPS": "many"}, "FORGE_MAX_STEPS must be an integer"),
+        ({"FORGE_MAX_STEPS": "-1"}, "FORGE_MAX_STEPS must be at least 0"),
+        (
+            {"FORGE_MAX_CONTEXT_TOKENS": "0"},
+            "FORGE_MAX_CONTEXT_TOKENS must be at least 1",
+        ),
+        ({"FORGE_RESERVE_TOKENS": "1.5"}, "FORGE_RESERVE_TOKENS must be an integer"),
+    ],
+)
+def test_invalid_budgets_are_rejected(env: dict[str, str], match: str) -> None:
+    with pytest.raises(ConfigError, match=match):
+        load_config(environ={**VALID_ENV, **env})
+
+
+def test_reserve_must_be_below_context_budget() -> None:
+    with pytest.raises(ConfigError, match="reserve_tokens must be less than"):
+        load_config(
+            environ={**VALID_ENV, "FORGE_MAX_CONTEXT_TOKENS": "100"},
+            reserve_tokens=100,
+        )
+
+
+def test_sessions_dir_resolution_precedence(tmp_path: Path) -> None:
+    env = {
+        "FORGE_SESSIONS_DIR": str(tmp_path / "env"),
+        "XDG_DATA_HOME": str(tmp_path / "xdg"),
+    }
+
+    assert resolve_sessions_dir(env) == tmp_path / "env"
+    assert resolve_sessions_dir(env, tmp_path / "cli") == tmp_path / "cli"
+    assert resolve_sessions_dir({"XDG_DATA_HOME": str(tmp_path / "xdg")}) == (
+        tmp_path / "xdg" / "forge" / "sessions"
+    )
+    assert (
+        resolve_sessions_dir({"FORGE_SESSIONS_DIR": "~/forge-anywhere"})
+        .as_posix()
+        .endswith("forge-anywhere")
+    )
 
 
 def test_blank_timeout_falls_back_to_default() -> None:

@@ -6,6 +6,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
@@ -16,12 +17,19 @@ from pydantic import (
     SecretStr,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_PROVIDER = "groq"
+DEFAULT_MAX_STEPS = 8
+DEFAULT_RESERVE_TOKENS = 0
 ENV_PROVIDER = "FORGE_PROVIDER"
 ENV_BASE_URL = "FORGE_BASE_URL"
+ENV_SESSIONS_DIR = "FORGE_SESSIONS_DIR"
+ENV_MAX_STEPS = "FORGE_MAX_STEPS"
+ENV_MAX_CONTEXT_TOKENS = "FORGE_MAX_CONTEXT_TOKENS"
+ENV_RESERVE_TOKENS = "FORGE_RESERVE_TOKENS"
 
 _ENV_LOADED = False
 
@@ -89,12 +97,50 @@ class ProviderConfig(BaseModel):
         return value.rstrip("/")
 
 
+def default_sessions_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Default local sessions directory, honoring ``XDG_DATA_HOME``."""
+    env = os.environ if environ is None else environ
+    xdg = env.get("XDG_DATA_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "forge" / "sessions"
+    return Path.home() / ".local" / "share" / "forge" / "sessions"
+
+
 class AppConfig(BaseModel):
     """Top-level application configuration."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     provider: ProviderConfig
+    sessions_dir: Path = Field(default_factory=default_sessions_dir)
+    max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=0)
+    max_context_tokens: int | None = Field(default=None, gt=0)
+    reserve_tokens: int = Field(default=DEFAULT_RESERVE_TOKENS, ge=0)
+
+    @model_validator(mode="after")
+    def _check_reserve(self) -> AppConfig:
+        if (
+            self.max_context_tokens is not None
+            and self.reserve_tokens >= self.max_context_tokens
+        ):
+            raise ValueError("reserve_tokens must be less than max_context_tokens")
+        return self
+
+
+def resolve_sessions_dir(
+    environ: Mapping[str, str] | None = None,
+    cli_value: str | Path | None = None,
+) -> Path:
+    """Sessions directory by precedence: CLI, ``FORGE_SESSIONS_DIR``, default.
+
+    Resolvable without provider credentials so session listing and reset
+    work before :func:`load_config` has validated anything else.
+    """
+    env = os.environ if environ is None else environ
+    value = cli_value if cli_value is not None else env.get(ENV_SESSIONS_DIR)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default_sessions_dir(env)
+    return Path(value).expanduser()
 
 
 def load_env() -> None:
@@ -116,6 +162,10 @@ def load_config(
     api_key: str | None = None,
     model: str | None = None,
     timeout: float | str | None = None,
+    sessions_dir: str | Path | None = None,
+    max_steps: int | str | None = None,
+    max_context_tokens: int | str | None = None,
+    reserve_tokens: int | str | None = None,
 ) -> AppConfig:
     """Build validated configuration.
 
@@ -133,14 +183,30 @@ def load_config(
         "timeout": _resolve_timeout(timeout, env, preset.timeout_env),
     }
 
+    budgets = {
+        "sessions_dir": resolve_sessions_dir(env, sessions_dir),
+        "max_steps": _resolve_int(
+            ENV_MAX_STEPS, max_steps, env, default=DEFAULT_MAX_STEPS, minimum=0
+        ),
+        "max_context_tokens": _resolve_optional_int(
+            ENV_MAX_CONTEXT_TOKENS, max_context_tokens, env, minimum=1
+        ),
+        "reserve_tokens": _resolve_int(
+            ENV_RESERVE_TOKENS,
+            reserve_tokens,
+            env,
+            default=DEFAULT_RESERVE_TOKENS,
+            minimum=0,
+        ),
+    }
+
     try:
         provider_config = ProviderConfig(**values)
+        return AppConfig(provider=provider_config, **budgets)
     except ValidationError as exc:
         raise ConfigError(
             f"Invalid configuration: {_format_validation_error(exc)}"
         ) from exc
-
-    return AppConfig(provider=provider_config)
 
 
 def _resolve_preset(
@@ -209,6 +275,43 @@ def _resolve_timeout(
         raise ConfigError(f"{env_name} must be greater than 0.")
 
     return timeout
+
+
+def _parse_int(value: Any, env_name: str, *, minimum: int) -> int:
+    try:
+        parsed = int(str(value).strip(), 10)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{env_name} must be an integer.") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{env_name} must be at least {minimum}.")
+    return parsed
+
+
+def _resolve_int(
+    env_name: str,
+    cli_value: int | str | None,
+    environ: Mapping[str, str],
+    *,
+    default: int,
+    minimum: int,
+) -> int:
+    value = cli_value if cli_value is not None else environ.get(env_name)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    return _parse_int(value, env_name, minimum=minimum)
+
+
+def _resolve_optional_int(
+    env_name: str,
+    cli_value: int | str | None,
+    environ: Mapping[str, str],
+    *,
+    minimum: int,
+) -> int | None:
+    value = cli_value if cli_value is not None else environ.get(env_name)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return _parse_int(value, env_name, minimum=minimum)
 
 
 def _format_validation_error(error: ValidationError) -> str:
