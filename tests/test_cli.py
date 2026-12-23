@@ -142,7 +142,8 @@ def test_missing_credentials_exit_cleanly(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == (
-        "forge: GROQ_API_KEY is not set. Add GROQ_API_KEY=... to .env or export it.\n"
+        "forge: GROQ_API_KEY is not set. Add FORGE_API_KEY=... or "
+        "GROQ_API_KEY=... to .env or export it.\n"
     )
 
 

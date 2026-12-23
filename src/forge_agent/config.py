@@ -26,6 +26,9 @@ DEFAULT_MAX_STEPS = 8
 DEFAULT_RESERVE_TOKENS = 0
 ENV_PROVIDER = "FORGE_PROVIDER"
 ENV_BASE_URL = "FORGE_BASE_URL"
+ENV_API_KEY = "FORGE_API_KEY"
+ENV_MODEL = "FORGE_MODEL"
+ENV_TIMEOUT = "FORGE_TIMEOUT"
 ENV_SESSIONS_DIR = "FORGE_SESSIONS_DIR"
 ENV_MAX_STEPS = "FORGE_MAX_STEPS"
 ENV_MAX_CONTEXT_TOKENS = "FORGE_MAX_CONTEXT_TOKENS"
@@ -36,13 +39,22 @@ _ENV_LOADED = False
 
 @dataclass(frozen=True, slots=True)
 class ProviderPreset:
-    """Environment and endpoint defaults for a provider family."""
+    """Environment and endpoint defaults for a provider family.
+
+    The ``*_env`` names are preset-specific fallbacks: the provider-neutral
+    ``FORGE_API_KEY``/``FORGE_MODEL``/``FORGE_TIMEOUT`` variables take
+    precedence over them, so configuration never depends on one vendor's
+    variable names. Local presets may not require an API key and may ship
+    a default model.
+    """
 
     name: str
     base_url: str
     api_key_env: str
     model_env: str
     timeout_env: str
+    requires_api_key: bool = True
+    default_model: str | None = None
 
 
 PROVIDER_PRESETS: dict[str, ProviderPreset] = {
@@ -52,6 +64,15 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="GROQ_API_KEY",
         model_env="GROQ_MODEL",
         timeout_env="GROQ_TIMEOUT",
+    ),
+    "ollama": ProviderPreset(
+        name="ollama",
+        base_url="http://localhost:11434/v1",
+        api_key_env="OLLAMA_API_KEY",
+        model_env="OLLAMA_MODEL",
+        timeout_env="OLLAMA_TIMEOUT",
+        requires_api_key=False,
+        default_model="llama3.2",
     ),
 }
 
@@ -67,7 +88,8 @@ class ProviderConfig(BaseModel):
 
     name: str
     base_url: str
-    api_key: SecretStr = Field(repr=False)
+    # Optional: local inference servers commonly need no key at all.
+    api_key: SecretStr | None = Field(default=None, repr=False)
     model: str
     timeout: float = Field(default=DEFAULT_TIMEOUT, gt=0, allow_inf_nan=False)
 
@@ -84,9 +106,7 @@ class ProviderConfig(BaseModel):
     @classmethod
     def _strip_secret(cls, value: Any) -> Any:
         if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                raise ValueError("must not be blank")
+            value = value.strip() or None
         return value
 
     @field_validator("base_url")
@@ -178,9 +198,9 @@ def load_config(
     values = {
         "name": preset.name,
         "base_url": _resolve_base_url(base_url, env, preset),
-        "api_key": _required_text(preset.api_key_env, api_key, env),
-        "model": _required_text(preset.model_env, model, env),
-        "timeout": _resolve_timeout(timeout, env, preset.timeout_env),
+        "api_key": _resolve_api_key(preset, api_key, env),
+        "model": _resolve_model(preset, model, env),
+        "timeout": _resolve_timeout(timeout, env, preset),
     }
 
     budgets = {
@@ -241,38 +261,74 @@ def _resolve_base_url(
     return value.strip()
 
 
-def _required_text(
-    name: str,
+def _first_env_text(
+    environ: Mapping[str, str],
+    *names: str,
+) -> tuple[str, str] | None:
+    """First non-blank environment value, with the variable it came from."""
+    for name in names:
+        value = environ.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip(), name
+    return None
+
+
+def _resolve_api_key(
+    preset: ProviderPreset,
+    cli_value: str | None,
+    environ: Mapping[str, str],
+) -> str | None:
+    if cli_value is not None and cli_value.strip():
+        return cli_value.strip()
+    found = _first_env_text(environ, ENV_API_KEY, preset.api_key_env)
+    if found is not None:
+        return found[0]
+    if preset.requires_api_key:
+        raise ConfigError(
+            f"{preset.api_key_env} is not set. Add {ENV_API_KEY}=... or "
+            f"{preset.api_key_env}=... to .env or export it."
+        )
+    return None
+
+
+def _resolve_model(
+    preset: ProviderPreset,
     cli_value: str | None,
     environ: Mapping[str, str],
 ) -> str:
-    value = cli_value if cli_value is not None else environ.get(name)
-
-    if value is None:
-        raise ConfigError(f"{name} is not set. Add {name}=... to .env or export it.")
-    if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"{name} must not be blank.")
-
-    return value.strip()
+    if cli_value is not None and cli_value.strip():
+        return cli_value.strip()
+    found = _first_env_text(environ, ENV_MODEL, preset.model_env)
+    if found is not None:
+        return found[0]
+    if preset.default_model is not None:
+        return preset.default_model
+    raise ConfigError(
+        f"{preset.model_env} is not set. Add {ENV_MODEL}=... or "
+        f"{preset.model_env}=... to .env or export it."
+    )
 
 
 def _resolve_timeout(
     cli_value: float | str | None,
     environ: Mapping[str, str],
-    env_name: str,
+    preset: ProviderPreset,
 ) -> float:
-    value = cli_value if cli_value is not None else environ.get(env_name)
-
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return DEFAULT_TIMEOUT
+    source = ENV_TIMEOUT
+    value: Any = cli_value
+    if value is None:
+        found = _first_env_text(environ, ENV_TIMEOUT, preset.timeout_env)
+        if found is None:
+            return DEFAULT_TIMEOUT
+        value, source = found
 
     try:
         timeout = float(value)
     except (TypeError, ValueError) as exc:
-        raise ConfigError(f"{env_name} must be a number of seconds.") from exc
+        raise ConfigError(f"{source} must be a number of seconds.") from exc
 
     if not math.isfinite(timeout) or timeout <= 0:
-        raise ConfigError(f"{env_name} must be greater than 0.")
+        raise ConfigError(f"{source} must be greater than 0.")
 
     return timeout
 

@@ -121,8 +121,11 @@ class OpenAICompatibleProvider:
         )
 
     def _headers(self) -> dict[str, str]:
+        # Local inference servers commonly run without any API key.
+        if self._config.api_key is None:
+            return {}
         api_key = self._config.api_key.get_secret_value()
-        return {"Authorization": f"Bearer {api_key}"}
+        return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     @staticmethod
     def _serialize_message(message: Message) -> dict[str, Any]:

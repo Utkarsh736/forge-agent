@@ -9,6 +9,7 @@ from forge_agent.config import (
     DEFAULT_TIMEOUT,
     PROVIDER_PRESETS,
     ConfigError,
+    ProviderConfig,
     default_sessions_dir,
     load_config,
     resolve_sessions_dir,
@@ -92,12 +93,12 @@ def test_missing_api_key_is_rejected() -> None:
 
 
 def test_blank_api_key_is_rejected() -> None:
-    with pytest.raises(ConfigError, match="GROQ_API_KEY must not be blank"):
+    with pytest.raises(ConfigError, match="GROQ_API_KEY is not set"):
         load_config(environ={**VALID_ENV, "GROQ_API_KEY": "   "})
 
 
 def test_blank_model_is_rejected() -> None:
-    with pytest.raises(ConfigError, match="GROQ_MODEL must not be blank"):
+    with pytest.raises(ConfigError, match="GROQ_MODEL is not set"):
         load_config(environ={**VALID_ENV, "GROQ_MODEL": "   "})
 
 
@@ -187,6 +188,71 @@ def test_sessions_dir_resolution_precedence(tmp_path: Path) -> None:
         .as_posix()
         .endswith("forge-anywhere")
     )
+
+
+def test_generic_forge_env_names_work_without_vendor_names() -> None:
+    config = load_config(
+        environ={
+            "FORGE_API_KEY": "generic-key",
+            "FORGE_MODEL": "generic-model",
+            "FORGE_TIMEOUT": "12",
+        }
+    )
+
+    assert config.provider.api_key is not None
+    assert config.provider.api_key.get_secret_value() == "generic-key"
+    assert config.provider.model == "generic-model"
+    assert config.provider.timeout == 12
+
+
+def test_generic_env_beats_preset_specific_env() -> None:
+    config = load_config(
+        environ={
+            **VALID_ENV,
+            "FORGE_API_KEY": "generic-key",
+            "FORGE_MODEL": "generic-model",
+            "FORGE_TIMEOUT": "9",
+        }
+    )
+
+    assert config.provider.api_key.get_secret_value() == "generic-key"  # type: ignore[union-attr]
+    assert config.provider.model == "generic-model"
+    assert config.provider.timeout == 9
+
+
+def test_ollama_preset_needs_no_key_and_defaults_model() -> None:
+    config = load_config(environ={}, provider="ollama")
+
+    assert config.provider.name == "ollama"
+    assert config.provider.base_url == "http://localhost:11434/v1"
+    assert config.provider.api_key is None
+    assert config.provider.model == "llama3.2"
+
+
+def test_ollama_model_and_key_overrides() -> None:
+    by_preset_env = load_config(
+        environ={"OLLAMA_MODEL": "qwen2.5", "OLLAMA_API_KEY": "local-key"},
+        provider="ollama",
+    )
+    by_generic_env = load_config(
+        environ={"OLLAMA_MODEL": "qwen2.5", "FORGE_MODEL": "mistral"},
+        provider="ollama",
+    )
+
+    assert by_preset_env.provider.model == "qwen2.5"
+    assert by_preset_env.provider.api_key.get_secret_value() == "local-key"  # type: ignore[union-attr]
+    assert by_generic_env.provider.model == "mistral"
+
+
+def test_blank_api_key_becomes_none_on_provider_config() -> None:
+    config = ProviderConfig(
+        name="ollama",
+        base_url="http://localhost:11434/v1",
+        api_key="   ",
+        model="llama3.2",
+    )
+
+    assert config.api_key is None
 
 
 def test_blank_timeout_falls_back_to_default() -> None:

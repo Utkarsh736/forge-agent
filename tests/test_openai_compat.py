@@ -103,6 +103,31 @@ def test_generate_sends_expected_request_and_parses_response() -> None:
     assert response.raw == completion_payload()
 
 
+def test_no_authorization_header_without_api_key() -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200, json=completion_payload())
+
+    config = ProviderConfig(
+        name="ollama",
+        base_url=BASE_URL,
+        api_key=None,
+        model="llama3.2",
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(config, client=client)
+        response = provider.generate(
+            ModelRequest(
+                model="llama3.2", messages=[Message(role="user", content="hi")]
+            )
+        )
+
+    assert response.message.content == "Hello!"
+    assert "Authorization" not in captured["request"].headers
+
+
 def test_optional_generation_fields_are_omitted_when_unset() -> None:
     captured: dict[str, httpx.Request] = {}
 
