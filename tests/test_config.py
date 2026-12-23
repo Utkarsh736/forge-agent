@@ -117,6 +117,15 @@ def test_budget_defaults() -> None:
     assert config.sessions_dir == default_sessions_dir(VALID_ENV)
 
 
+def test_max_retries_default_env_and_cli() -> None:
+    assert load_config(environ=VALID_ENV).max_retries == 2
+    assert load_config(environ={**VALID_ENV, "FORGE_MAX_RETRIES": "5"}).max_retries == 5
+    assert load_config(environ=VALID_ENV, max_retries=0).max_retries == 0
+
+    with pytest.raises(ConfigError, match="FORGE_MAX_RETRIES must be at least 0"):
+        load_config(environ={**VALID_ENV, "FORGE_MAX_RETRIES": "-1"})
+
+
 def test_budget_environment_values_are_parsed() -> None:
     config = load_config(
         environ={

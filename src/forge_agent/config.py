@@ -24,6 +24,7 @@ DEFAULT_TIMEOUT = 60.0
 DEFAULT_PROVIDER = "groq"
 DEFAULT_MAX_STEPS = 8
 DEFAULT_RESERVE_TOKENS = 0
+DEFAULT_MAX_RETRIES = 2
 ENV_PROVIDER = "FORGE_PROVIDER"
 ENV_BASE_URL = "FORGE_BASE_URL"
 ENV_API_KEY = "FORGE_API_KEY"
@@ -33,6 +34,7 @@ ENV_SESSIONS_DIR = "FORGE_SESSIONS_DIR"
 ENV_MAX_STEPS = "FORGE_MAX_STEPS"
 ENV_MAX_CONTEXT_TOKENS = "FORGE_MAX_CONTEXT_TOKENS"
 ENV_RESERVE_TOKENS = "FORGE_RESERVE_TOKENS"
+ENV_MAX_RETRIES = "FORGE_MAX_RETRIES"
 
 _ENV_LOADED = False
 
@@ -136,6 +138,7 @@ class AppConfig(BaseModel):
     max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=0)
     max_context_tokens: int | None = Field(default=None, gt=0)
     reserve_tokens: int = Field(default=DEFAULT_RESERVE_TOKENS, ge=0)
+    max_retries: int = Field(default=DEFAULT_MAX_RETRIES, ge=0)
 
     @model_validator(mode="after")
     def _check_reserve(self) -> AppConfig:
@@ -186,6 +189,7 @@ def load_config(
     max_steps: int | str | None = None,
     max_context_tokens: int | str | None = None,
     reserve_tokens: int | str | None = None,
+    max_retries: int | str | None = None,
 ) -> AppConfig:
     """Build validated configuration.
 
@@ -216,6 +220,13 @@ def load_config(
             reserve_tokens,
             env,
             default=DEFAULT_RESERVE_TOKENS,
+            minimum=0,
+        ),
+        "max_retries": _resolve_int(
+            ENV_MAX_RETRIES,
+            max_retries,
+            env,
+            default=DEFAULT_MAX_RETRIES,
             minimum=0,
         ),
     }
