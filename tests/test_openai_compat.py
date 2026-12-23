@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from forge_agent.config import ProviderConfig
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall, ToolDefinition
 from forge_agent.providers.base import (
     ModelRequest,
     ModelResponse,
@@ -220,6 +220,169 @@ def test_injected_client_is_not_closed_by_provider() -> None:
         provider.close()
 
         assert not client.is_closed
+
+
+def tool_call_payload() -> dict[str, Any]:
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "echo",
+                                "arguments": '{"text": "hi"}',
+                            },
+                        },
+                        {
+                            "id": "call-2",
+                            "type": "function",
+                            "function": {"name": "ping", "arguments": {}},
+                        },
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ]
+    }
+
+
+def test_generate_parses_tool_calls_and_null_content() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=tool_call_payload())
+
+    response = generate(handler)
+
+    assert response.finish_reason == "tool_calls"
+    assert response.message.content == ""
+    assert response.tool_calls == (
+        ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}'),
+        ToolCall(id="call-2", name="ping", arguments="{}"),
+    )
+
+
+def test_generate_sends_tools_and_tool_history() -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200, json=completion_payload())
+
+    request = ModelRequest(
+        model="tool-model",
+        messages=[
+            Message(role="user", content="echo hi"),
+            Message(
+                role="assistant",
+                tool_calls=(
+                    ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}'),
+                ),
+            ),
+            Message(
+                role="tool",
+                content="hi",
+                name="echo",
+                tool_call_id="call-1",
+            ),
+        ],
+        tools=(
+            ToolDefinition(
+                name="echo",
+                description="Repeat text",
+                parameters={
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            ),
+            ToolDefinition(name="ping"),
+        ),
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(make_config(), client=client)
+        provider.generate(request)
+
+    assert json.loads(captured["request"].content) == {
+        "model": "tool-model",
+        "messages": [
+            {"role": "user", "content": "echo hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "echo",
+                            "arguments": '{"text": "hi"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "content": "hi",
+                "name": "echo",
+                "tool_call_id": "call-1",
+            },
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "description": "Repeat text",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "tool_calls",
+    [
+        [{"function": {"name": "echo", "arguments": "{}"}}],
+        [{"id": "call-1", "function": {"arguments": "{}"}}],
+        [{"id": "call-1", "function": {"name": "echo", "arguments": 123}}],
+        [{"id": "", "function": {"name": "echo", "arguments": "{}"}}],
+    ],
+)
+def test_malformed_tool_calls_map_to_response_error(tool_calls: Any) -> None:
+    payload = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": tool_calls,
+                },
+                "finish_reason": "tool_calls",
+            }
+        ]
+    }
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(ProviderResponseError, match="unexpected response shape"):
+        generate(handler)
 
 
 def test_context_manager_returns_provider() -> None:

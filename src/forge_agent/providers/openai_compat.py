@@ -10,7 +10,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from forge_agent.config import ProviderConfig
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall
 from forge_agent.providers.base import (
     ModelRequest,
     ModelResponse,
@@ -26,8 +26,21 @@ from forge_agent.providers.base import (
 _MAX_ERROR_DETAIL = 500
 
 
+class _OpenAIFunctionCall(BaseModel):
+    name: str = Field(min_length=1)
+    arguments: str | dict[str, Any] = "{}"
+
+
+class _OpenAIToolCall(BaseModel):
+    id: str = Field(min_length=1)
+    function: _OpenAIFunctionCall
+
+
 class _OpenAIMessage(BaseModel):
-    content: str
+    # Nullable but required: providers send null content on tool-call replies,
+    # while a message with no content field at all is a malformed response.
+    content: str | None
+    tool_calls: list[_OpenAIToolCall] | None = None
 
 
 class _OpenAIChoice(BaseModel):
@@ -90,7 +103,18 @@ class OpenAICompatibleProvider:
 
         choice = completion.choices[0]
         return ModelResponse(
-            message=Message(role="assistant", content=choice.message.content),
+            message=Message(
+                role="assistant",
+                content=choice.message.content or "",
+                tool_calls=tuple(
+                    ToolCall(
+                        id=call.id,
+                        name=call.function.name,
+                        arguments=call.function.arguments,
+                    )
+                    for call in choice.message.tool_calls or ()
+                ),
+            ),
             finish_reason=choice.finish_reason,
             usage=completion.usage,
             raw=data,
@@ -101,11 +125,29 @@ class OpenAICompatibleProvider:
         return {"Authorization": f"Bearer {api_key}"}
 
     @staticmethod
-    def _build_payload(request: ModelRequest) -> dict[str, Any]:
+    def _serialize_message(message: Message) -> dict[str, Any]:
+        payload: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.name is not None:
+            payload["name"] = message.name
+        if message.tool_call_id is not None:
+            payload["tool_call_id"] = message.tool_call_id
+        if message.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                }
+                for call in message.tool_calls
+            ]
+        return payload
+
+    @classmethod
+    def _build_payload(cls, request: ModelRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": [
-                message.model_dump(exclude_none=True) for message in request.messages
+                cls._serialize_message(message) for message in request.messages
             ],
         }
 
@@ -113,6 +155,22 @@ class OpenAICompatibleProvider:
             payload["temperature"] = request.temperature
         if request.max_tokens is not None:
             payload["max_tokens"] = request.max_tokens
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": definition.name,
+                        **(
+                            {"description": definition.description}
+                            if definition.description
+                            else {}
+                        ),
+                        "parameters": definition.parameters,
+                    },
+                }
+                for definition in request.tools
+            ]
 
         return payload
 

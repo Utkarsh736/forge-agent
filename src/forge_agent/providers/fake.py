@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Self
 
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall
 from forge_agent.providers.base import (
     ModelRequest,
     ModelResponse,
@@ -23,6 +23,25 @@ def text_response(
     """Build a normalized assistant response containing plain text."""
     return ModelResponse(
         message=Message(role="assistant", content=text),
+        finish_reason=finish_reason,
+        usage=usage,
+    )
+
+
+def tool_call_response(
+    tool_calls: Iterable[ToolCall],
+    *,
+    content: str = "",
+    finish_reason: str = "tool_calls",
+    usage: Usage | None = None,
+) -> ModelResponse:
+    """Build a normalized assistant response that asks for tool calls."""
+    return ModelResponse(
+        message=Message(
+            role="assistant",
+            content=content,
+            tool_calls=tuple(tool_calls),
+        ),
         finish_reason=finish_reason,
         usage=usage,
     )
@@ -67,4 +86,4 @@ class FakeProvider:
         self.close()
 
 
-__all__ = ["FakeProvider", "text_response"]
+__all__ = ["FakeProvider", "text_response", "tool_call_response"]
