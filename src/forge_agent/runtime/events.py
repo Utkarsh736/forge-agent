@@ -18,6 +18,7 @@ class EventType(StrEnum):
     MODEL_RESPONSE = "model_response"
     TOOL_CALL_REQUESTED = "tool_call_requested"
     TOOL_CALL_COMPLETED = "tool_call_completed"
+    CONTEXT_COMPACTED = "context_compacted"
     TURN_COMPLETED = "turn_completed"
 
 
@@ -40,6 +41,9 @@ class AgentEvent:
     tool_call_id: str | None = None
     tool_name: str | None = None
     tool_status: str | None = None
+    compacted_messages: int = 0
+    context_tokens_before: int | None = None
+    context_tokens_after: int | None = None
 
     @property
     def kind(self) -> EventType:

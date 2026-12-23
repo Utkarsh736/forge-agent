@@ -22,6 +22,7 @@ from forge_agent.providers.fake import (
 )
 from forge_agent.runtime import (
     AgentRuntime,
+    ContextBudget,
     EventType,
     InMemoryEventSink,
     SessionState,
@@ -512,6 +513,58 @@ def test_no_tools_registered_means_no_tools_offered_and_calls_error() -> None:
     assert provider.requests[0].tools == ()
     assert result.tool_results[0].error == "Unknown tool 'echo'."
     assert result.content == "no tools here"
+
+
+def test_context_budget_compacts_history_before_request_and_emits_event() -> None:
+    provider = FakeProvider([text_response("done")])
+    sink = InMemoryEventSink()
+    runtime = AgentRuntime(
+        provider,
+        "test-model",
+        event_sink=sink,
+        system_prompt="test system prompt",
+        context_budget=ContextBudget(max_tokens=200),
+    )
+    state = SessionState(
+        messages=[
+            Message(role="system", content="test system prompt"),
+            *[
+                Message(role="user", content=f"old message {i} " + "x" * 160)
+                for i in range(6)
+            ],
+        ]
+    )
+
+    result = runtime.run_turn(state, "latest prompt " + "y" * 40)
+
+    assert result.stop_reason is StopReason.COMPLETED
+    sent = provider.requests[0].messages
+    assert any("summary" in m.content.lower() for m in sent)
+    assert sent[-1].content.startswith("latest prompt")
+    compacted = [e for e in sink.events if e.type is EventType.CONTEXT_COMPACTED]
+    assert len(compacted) == 1
+    assert compacted[0].compacted_messages >= 1
+    assert compacted[0].context_tokens_before is not None
+    assert compacted[0].context_tokens_after is not None
+    assert compacted[0].context_tokens_after < compacted[0].context_tokens_before  # type: ignore[operator]
+
+
+def test_unexpected_provider_exception_becomes_provider_error_result() -> None:
+    class ExplodingProvider:
+        def generate(self, request: ModelRequest) -> ModelResponse:
+            raise RuntimeError("kaboom")
+
+    runtime = AgentRuntime(
+        ExplodingProvider(), "test-model", system_prompt="test system prompt"
+    )
+    state = SessionState()
+
+    result = runtime.run_turn(state, "hello")
+
+    assert result.stop_reason is StopReason.PROVIDER_ERROR
+    assert result.error is not None
+    assert "kaboom" in str(result.error)
+    assert state.messages[-1] == Message(role="user", content="hello")
 
 
 def test_tool_context_is_visible_to_tools() -> None:

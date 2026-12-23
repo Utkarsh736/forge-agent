@@ -1,6 +1,11 @@
 """Agent runtime: conversation state, events, and the model-step loop."""
 
 from forge_agent.runtime.agent import AgentRuntime
+from forge_agent.runtime.context import (
+    ContextBudget,
+    compact_messages,
+    estimate_tokens,
+)
 from forge_agent.runtime.events import (
     AgentEvent,
     EventKind,
@@ -16,6 +21,7 @@ from forge_agent.runtime.state import ConversationState, SessionState
 __all__ = [
     "AgentEvent",
     "AgentRuntime",
+    "ContextBudget",
     "ConversationState",
     "EventKind",
     "EventSink",
@@ -26,4 +32,6 @@ __all__ = [
     "StopReason",
     "TurnResult",
     "build_system_prompt",
+    "compact_messages",
+    "estimate_tokens",
 ]

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from forge_agent.messages import Message
 from forge_agent.providers.base import Provider
+from forge_agent.runtime.context import ContextBudget, Summarizer
 from forge_agent.runtime.events import (
     AgentEvent,
     EventSink,
@@ -46,6 +47,8 @@ class AgentRuntime:
         max_tokens: int | None = None,
         tools: ToolRegistry | Iterable[Tool] | None = None,
         cancel_event: threading.Event | None = None,
+        context_budget: ContextBudget | None = None,
+        summarizer: Summarizer | None = None,
     ) -> None:
         if max_steps < 0:
             raise ValueError("max_steps must be zero or greater")
@@ -67,6 +70,8 @@ class AgentRuntime:
         self.max_tokens = max_tokens
         self.tools = ensure_registry(tools)
         self.cancel_event = cancel_event
+        self.context_budget = context_budget
+        self.summarizer = summarizer
 
     def start_session(self) -> SessionState:
         """Create a session with the system prompt already in place."""
@@ -125,6 +130,8 @@ class AgentRuntime:
             cancel_event=cancel_event
             if cancel_event is not None
             else self.cancel_event,
+            context_budget=self.context_budget,
+            summarizer=self.summarizer,
         )
 
     @property

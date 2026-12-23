@@ -9,7 +9,9 @@ A turn ends when exactly one of these holds:
 - ``max_steps``: the model-step budget ran out while tool calls were still
   pending. Results for the last step's calls are recorded first, so the
   history never ends on an unanswered tool call.
-- ``provider_error``: the provider raised a :class:`ProviderError`.
+- ``provider_error``: the provider raised a :class:`ProviderError` (or an
+  unexpected exception, wrapped into one so a misbehaving provider cannot
+  crash the turn).
 - ``cancelled``: execution was interrupted (``KeyboardInterrupt``), a tool
   reported cancellation, or the cancel event was set before a model step
   or tool call. Pending calls get cancelled tool results and no further
@@ -33,6 +35,12 @@ from forge_agent.providers.base import (
     ModelResponse,
     Provider,
     ProviderError,
+    ProviderResponseError,
+)
+from forge_agent.runtime.context import (
+    ContextBudget,
+    Summarizer,
+    compact_messages,
 )
 from forge_agent.runtime.events import AgentEvent, EventSink, EventType
 from forge_agent.runtime.state import SessionState
@@ -99,6 +107,8 @@ def run_model_loop(
     max_tokens: int | None = None,
     tools: ToolRegistry | Iterable[Tool] | None = None,
     cancel_event: threading.Event | None = None,
+    context_budget: ContextBudget | None = None,
+    summarizer: Summarizer | None = None,
 ) -> TurnResult:
     """Run model steps (and any tools they request) until the turn ends."""
     if max_steps < 0:
@@ -122,6 +132,8 @@ def run_model_loop(
                 response=last_response,
                 tool_results=all_results,
             )
+
+        _compact(state, context_budget, summarizer, event_sink, step)
 
         event_sink.emit(AgentEvent(type=EventType.MODEL_REQUEST, step=step))
         request = ModelRequest(
@@ -147,6 +159,16 @@ def run_model_loop(
                 event_sink,
                 stop_reason=StopReason.CANCELLED,
                 steps=step,
+                tool_results=all_results,
+            )
+        except Exception as exc:  # a misbehaving provider must not crash the turn
+            return _finish(
+                event_sink,
+                stop_reason=StopReason.PROVIDER_ERROR,
+                steps=step,
+                error=ProviderResponseError(
+                    f"Provider failed unexpectedly: {exc.__class__.__name__}: {exc}"
+                ),
                 tool_results=all_results,
             )
 
@@ -204,6 +226,30 @@ def run_model_loop(
         steps=max_steps,
         response=last_response,
         tool_results=all_results,
+    )
+
+
+def _compact(
+    state: SessionState,
+    budget: ContextBudget | None,
+    summarizer: Summarizer | None,
+    event_sink: EventSink,
+    step: int,
+) -> None:
+    if budget is None or not budget.enabled:
+        return
+    outcome = compact_messages(state.messages, budget, summarizer=summarizer)
+    if not outcome.summarized:
+        return
+    state.messages[:] = outcome.messages
+    event_sink.emit(
+        AgentEvent(
+            type=EventType.CONTEXT_COMPACTED,
+            step=step,
+            compacted_messages=outcome.compacted_messages,
+            context_tokens_before=outcome.tokens_before,
+            context_tokens_after=outcome.tokens_after,
+        )
     )
 
 
