@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import io
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
-from forge_agent.cli import main
+from forge_agent.cli import _ProgressEventSink, main
 from forge_agent.config import ProviderConfig
 from forge_agent.messages import Message
 from forge_agent.providers.base import ProviderError
 from forge_agent.providers.fake import text_response
+from forge_agent.runtime.events import AgentEvent, EventType
+from forge_agent.sessions import FileSessionStore
 
 from .conftest import RecordingFakeProvider
 
@@ -16,6 +20,10 @@ VALID_ENV = {
     "GROQ_API_KEY": "test-api-key",
     "GROQ_MODEL": "test-model",
 }
+
+
+def env_with_sessions(tmp_path: Path) -> dict[str, str]:
+    return {**VALID_ENV, "FORGE_SESSIONS_DIR": str(tmp_path / "sessions")}
 
 
 def test_prompt_is_joined_and_sent_to_provider(
@@ -160,6 +168,7 @@ def test_provider_failure_exits_with_error(
 def test_chat_preserves_history_across_turns_and_resets(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
     fake_provider: RecordingFakeProvider,
     fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
 ) -> None:
@@ -172,7 +181,7 @@ def test_chat_preserves_history_across_turns_and_resets(
     exit_code = main(
         ["chat"],
         provider_factory=fake_provider_factory,
-        environ=VALID_ENV,
+        environ=env_with_sessions(tmp_path),
     )
 
     assert exit_code == 0
@@ -195,6 +204,7 @@ def test_chat_preserves_history_across_turns_and_resets(
 def test_chat_reports_provider_errors_without_exiting(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
     fake_provider: RecordingFakeProvider,
     fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
 ) -> None:
@@ -205,9 +215,262 @@ def test_chat_reports_provider_errors_without_exiting(
     exit_code = main(
         ["chat"],
         provider_factory=fake_provider_factory,
-        environ=VALID_ENV,
+        environ=env_with_sessions(tmp_path),
     )
 
     assert exit_code == 0
     captured = capsys.readouterr()
     assert captured.err == "forge: model unavailable\n"
+
+
+def test_list_sessions_needs_no_credentials(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    store = FileSessionStore(tmp_path / "sessions")
+    store.save_messages(
+        "work-1",
+        [Message(role="system", content="p"), Message(role="user", content="fix auth")],
+    )
+
+    exit_code = main(
+        ["--list-sessions"],
+        provider_factory=fake_provider_factory,
+        environ={"FORGE_SESSIONS_DIR": str(tmp_path / "sessions")},
+    )
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "work-1" in out
+    assert "fix auth" in out
+    assert fake_provider.requests == []
+
+
+def test_list_sessions_empty(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["--list-sessions"],
+        provider_factory=fake_provider_factory,
+        environ={"FORGE_SESSIONS_DIR": str(tmp_path / "sessions")},
+    )
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == "No sessions found.\n"
+
+
+def test_reset_session_deletes_it(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    store = FileSessionStore(tmp_path / "sessions")
+    store.save_messages("work-1", [Message(role="user", content="hi")])
+    environ = {"FORGE_SESSIONS_DIR": str(tmp_path / "sessions")}
+
+    assert (
+        main(
+            ["--reset-session", "work-1"],
+            provider_factory=fake_provider_factory,
+            environ=environ,
+        )
+        == 0
+    )
+    assert "Session work-1 reset." in capsys.readouterr().out
+
+    assert (
+        main(
+            ["--reset-session", "work-1"],
+            provider_factory=fake_provider_factory,
+            environ=environ,
+        )
+        == 2
+    )
+    assert "no such session: work-1" in capsys.readouterr().err
+
+
+def test_chat_session_persists_and_resumes_by_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    fake_provider.responses.extend([text_response("one"), text_response("two")])
+    environ = env_with_sessions(tmp_path)
+
+    first_inputs = iter(["first prompt", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(first_inputs))
+    assert (
+        main(
+            ["chat", "--session", "work-1"],
+            provider_factory=fake_provider_factory,
+            environ=environ,
+        )
+        == 0
+    )
+
+    second_inputs = iter(["second prompt", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(second_inputs))
+    assert (
+        main(
+            ["chat", "--session", "work-1"],
+            provider_factory=fake_provider_factory,
+            environ=environ,
+        )
+        == 0
+    )
+
+    resumed = fake_provider.requests[1].messages
+    assert resumed[1:] == [
+        Message(role="user", content="first prompt"),
+        Message(role="assistant", content="one"),
+        Message(role="user", content="second prompt"),
+    ]
+    stored = FileSessionStore(tmp_path / "sessions").load("work-1")
+    assert stored.messages[-1] == Message(role="assistant", content="two")
+
+
+def test_continue_resumes_latest_session(
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    store = FileSessionStore(tmp_path / "sessions")
+    store.save_messages("older", [Message(role="user", content="older prompt")])
+    store.save_messages(
+        "latest",
+        [
+            Message(role="system", content="prompt"),
+            Message(role="user", content="latest prompt"),
+            Message(role="assistant", content="latest reply"),
+        ],
+    )
+
+    exit_code = main(
+        ["--continue", "next prompt"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 0
+    assert fake_provider.requests[0].messages[1:] == [
+        Message(role="user", content="latest prompt"),
+        Message(role="assistant", content="latest reply"),
+        Message(role="user", content="next prompt"),
+    ]
+
+
+def test_one_shot_without_session_flag_is_ephemeral(
+    tmp_path: Path,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["hello"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 0
+    assert not (tmp_path / "sessions").exists()
+
+
+def test_one_shot_session_persists_even_when_turn_fails(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    fake_provider.responses.append(ProviderError("model unavailable"))
+
+    exit_code = main(
+        ["--session", "job-1", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 1
+    assert capsys.readouterr().err == "forge: model unavailable\n"
+    stored = FileSessionStore(tmp_path / "sessions").load("job-1")
+    assert Message(role="user", content="hello") in stored.messages
+
+
+def test_session_and_continue_conflict_is_usage_error(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["--session", "a", "--continue", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 2
+    assert "--session and --continue cannot be combined" in capsys.readouterr().err
+
+
+def test_invalid_session_id_is_usage_error(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["--session", "../escape", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 2
+    assert "invalid session id" in capsys.readouterr().err
+    assert fake_provider.requests == []
+
+
+def test_budget_flags_are_wired_into_runtime(
+    capsys: pytest.CaptureFixture[str],
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["--max-steps", "0", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 1
+    assert fake_provider.requests == []
+    assert "maximum number of steps" in capsys.readouterr().err
+
+    exit_code = main(
+        ["--max-context-tokens", "100", "--reserve-tokens", "100", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+    assert exit_code == 2
+
+
+def test_progress_sink_reports_tools_and_compaction() -> None:
+    stream = io.StringIO()
+    sink = _ProgressEventSink(stream)
+
+    sink.emit(AgentEvent(type=EventType.MODEL_REQUEST, step=1))
+    sink.emit(AgentEvent(type=EventType.TOOL_CALL_REQUESTED, tool_name="echo"))
+    sink.emit(
+        AgentEvent(
+            type=EventType.TOOL_CALL_COMPLETED,
+            tool_name="echo",
+            tool_status="error",
+            error="boom",
+        )
+    )
+    sink.emit(AgentEvent(type=EventType.CONTEXT_COMPACTED, compacted_messages=12))
+
+    output = stream.getvalue()
+    assert "Running echo…" in output
+    assert "echo failed: boom" in output
+    assert "summarized 12 earlier messages" in output
+    assert "model" not in output.lower().split("running")[0]

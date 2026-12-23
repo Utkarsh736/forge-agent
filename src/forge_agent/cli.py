@@ -5,22 +5,66 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from typing import TextIO
 
 from forge_agent.config import (
     ConfigError,
     ProviderConfig,
     load_config,
     load_env,
+    resolve_sessions_dir,
 )
 from forge_agent.providers import Provider
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
-from forge_agent.runtime import AgentRuntime, SessionState, StopReason, TurnResult
+from forge_agent.runtime import (
+    AgentRuntime,
+    ContextBudget,
+    SessionState,
+    StopReason,
+    TurnResult,
+)
+from forge_agent.runtime.events import AgentEvent, EventType
+from forge_agent.sessions import (
+    FileSessionStore,
+    SessionNotFoundError,
+    SessionStore,
+    SessionStoreError,
+)
 
 ProviderFactory = Callable[[ProviderConfig], Provider]
 
 CHAT_COMMAND = "chat"
 _EXIT_COMMANDS = frozenset({"/exit", "/quit"})
 _MAX_STEPS_MESSAGE = "forge: stopped after reaching the maximum number of steps."
+
+
+class _ProgressEventSink:
+    """Terminal progress on stderr, keeping stdout for model output.
+
+    Only tool runs/failures and compaction are reported; ordinary model
+    waits stay quiet so one-shot output remains exactly the reply.
+    """
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+
+    def emit(self, event: AgentEvent) -> None:
+        if event.type is EventType.TOOL_CALL_REQUESTED and event.tool_name:
+            print(f"Running {event.tool_name}…", file=self._stream)
+        elif event.type is EventType.TOOL_CALL_COMPLETED and event.tool_name:
+            if event.tool_status == "error":
+                print(
+                    f"{event.tool_name} failed: {event.error or 'unknown error'}",
+                    file=self._stream,
+                )
+            elif event.tool_status == "cancelled":
+                print(f"{event.tool_name} cancelled.", file=self._stream)
+        elif event.type is EventType.CONTEXT_COMPACTED and event.compacted_messages:
+            print(
+                "Compacted conversation: "
+                f"summarized {event.compacted_messages} earlier messages.",
+                file=self._stream,
+            )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -34,6 +78,50 @@ def build_parser() -> argparse.ArgumentParser:
         "--chat",
         action="store_true",
         help="Start an interactive chat session",
+    )
+    parser.add_argument(
+        "--session",
+        metavar="ID",
+        help="Resume (or create) the persistent session with this ID",
+    )
+    parser.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="Resume the most recently updated persistent session",
+    )
+    parser.add_argument(
+        "--list-sessions",
+        action="store_true",
+        help="List persistent sessions and exit",
+    )
+    parser.add_argument(
+        "--reset-session",
+        metavar="ID",
+        help="Delete the persistent session with this ID and exit",
+    )
+    parser.add_argument(
+        "--sessions-dir",
+        metavar="PATH",
+        help="Override FORGE_SESSIONS_DIR (persistent session storage directory)",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        metavar="N",
+        help="Override FORGE_MAX_STEPS (model steps per turn)",
+    )
+    parser.add_argument(
+        "--max-context-tokens",
+        type=int,
+        metavar="N",
+        help="Override FORGE_MAX_CONTEXT_TOKENS (estimated context budget)",
+    )
+    parser.add_argument(
+        "--reserve-tokens",
+        type=int,
+        metavar="N",
+        help="Override FORGE_RESERVE_TOKENS (tokens held back for the reply)",
     )
     parser.add_argument(
         "--provider",
@@ -94,6 +182,106 @@ def _is_chat(args: argparse.Namespace) -> bool:
     return False
 
 
+def _flag_error(args: argparse.Namespace, chat_mode: bool) -> str | None:
+    if args.list_sessions and (
+        args.prompt
+        or chat_mode
+        or args.session
+        or args.continue_session
+        or args.reset_session
+    ):
+        return "--list-sessions cannot be combined with a prompt, chat, --session, --continue, or --reset-session."
+    if args.reset_session and (
+        args.prompt or chat_mode or args.session or args.continue_session
+    ):
+        return "--reset-session cannot be combined with a prompt, chat, --session, or --continue."
+    if args.session and args.continue_session:
+        return "--session and --continue cannot be combined."
+    return None
+
+
+def _list_sessions(store: SessionStore) -> int:
+    try:
+        summaries = store.list()
+    except SessionStoreError as exc:
+        print(f"forge: {exc}", file=sys.stderr)
+        return 1
+    if not summaries:
+        print("No sessions found.")
+        return 0
+    for summary in summaries:
+        updated = summary.updated_at.strftime("%Y-%m-%d %H:%M UTC")
+        print(
+            f"{summary.id}  {updated}  {summary.message_count} messages  {summary.title}"
+        )
+    return 0
+
+
+def _reset_session(store: SessionStore, session_id: str) -> int:
+    try:
+        store.delete(session_id)
+    except SessionNotFoundError:
+        print(f"forge: no such session: {session_id}", file=sys.stderr)
+        return 2
+    except SessionStoreError as exc:
+        print(f"forge: {exc}", file=sys.stderr)
+        return 1
+    print(f"Session {session_id} reset.")
+    return 0
+
+
+def _open_session(
+    store: SessionStore,
+    runtime: AgentRuntime,
+    *,
+    session_id: str | None,
+    continue_session: bool,
+    persistent: bool,
+) -> tuple[str | None, SessionState]:
+    """Resolve which session to run in: resumed, continued, new, or ephemeral.
+
+    Chat is always persistent (a fresh generated id when none is named).
+    One-shot prompts are ephemeral unless --session/--continue is given.
+    An explicitly named session that does not exist yet is created; a
+    corrupt stored session is an error rather than a silent overwrite.
+    """
+    if session_id is not None:
+        try:
+            record = store.load(session_id)
+        except SessionNotFoundError:
+            return session_id, runtime.start_session()
+        return session_id, SessionState(messages=list(record.messages))
+
+    if continue_session:
+        latest = store.latest()
+        if latest is not None:
+            record = store.load(latest.id)
+            return latest.id, SessionState(messages=list(record.messages))
+        new_id = store.new_id()
+        return new_id, runtime.start_session()
+
+    if persistent:
+        new_id = store.new_id()
+        return new_id, runtime.start_session()
+
+    return None, SessionState()
+
+
+def _save_session(
+    store: SessionStore, session_id: str | None, state: SessionState
+) -> None:
+    """Persist current history under ``session_id`` when persistent.
+
+    Save failures are reported but never mask the turn's own outcome.
+    """
+    if session_id is None:
+        return
+    try:
+        store.save_messages(session_id, state.messages)
+    except SessionStoreError as exc:
+        print(f"forge: could not save session '{session_id}': {exc}", file=sys.stderr)
+
+
 def _report_turn(result: TurnResult) -> int:
     """Print a one-shot turn result and return its process exit code."""
     if result.stop_reason is StopReason.PROVIDER_ERROR:
@@ -114,10 +302,23 @@ def _report_turn(result: TurnResult) -> int:
     return 0
 
 
-def _run_chat(runtime: AgentRuntime) -> int:
-    """Run the interactive chat loop until the user exits or input ends."""
-    state = runtime.start_session()
-    print("Forge chat. Type /exit to quit or /reset to clear the conversation.")
+def _run_chat(
+    runtime: AgentRuntime,
+    *,
+    store: SessionStore,
+    session_id: str | None,
+    state: SessionState,
+) -> int:
+    """Run the interactive chat loop until the user exits or input ends.
+
+    Every turn is persisted before its outcome is reported, including
+    provider failures, cancellations, and step-limit stops, so the stored
+    history always matches what the user saw.
+    """
+    print(
+        f"Forge chat. Session: {session_id}. "
+        "Type /exit to quit or /reset to clear the conversation."
+    )
 
     while True:
         try:
@@ -138,6 +339,7 @@ def _run_chat(runtime: AgentRuntime) -> int:
             return 0
         if command == "/reset":
             runtime.reset(state)
+            _save_session(store, session_id, state)
             print("Conversation reset.")
             continue
         if text.startswith("/"):
@@ -147,7 +349,13 @@ def _run_chat(runtime: AgentRuntime) -> int:
             )
             continue
 
-        result = runtime.run_turn(state, text)
+        try:
+            result = runtime.run_turn(state, text)
+        except KeyboardInterrupt:
+            _save_session(store, session_id, state)
+            print()
+            continue
+        _save_session(store, session_id, state)
 
         if result.stop_reason is StopReason.PROVIDER_ERROR:
             print(
@@ -170,17 +378,33 @@ def main(
     *,
     provider_factory: ProviderFactory | None = None,
     environ: Mapping[str, str] | None = None,
+    session_store: SessionStore | None = None,
 ) -> int:
     """Run the CLI and return a process exit code.
 
-    ``provider_factory`` and ``environ`` are injectable so the CLI can be tested
-    without network access or a developer's real environment.
+    ``provider_factory``, ``environ``, and ``session_store`` are injectable
+    so the CLI can be tested without network access or a developer's real
+    environment or session directory.
     """
     args = parse_args(argv)
     chat_mode = _is_chat(args)
 
     if environ is None:
         load_env()
+
+    error = _flag_error(args, chat_mode)
+    if error is not None:
+        print(f"forge: {error}", file=sys.stderr)
+        return 2
+
+    store: SessionStore = session_store or FileSessionStore(
+        resolve_sessions_dir(environ, args.sessions_dir)
+    )
+
+    if args.list_sessions:
+        return _list_sessions(store)
+    if args.reset_session:
+        return _reset_session(store, args.reset_session)
 
     try:
         config = load_config(
@@ -190,19 +414,47 @@ def main(
             api_key=args.api_key,
             model=args.model,
             timeout=args.timeout,
+            sessions_dir=args.sessions_dir,
+            max_steps=args.max_steps,
+            max_context_tokens=args.max_context_tokens,
+            reserve_tokens=args.reserve_tokens,
         )
     except ConfigError as exc:
         print(f"forge: {exc}", file=sys.stderr)
         return 2
 
+    if session_store is None:
+        store = FileSessionStore(config.sessions_dir)
+
     factory = provider_factory or _default_provider_factory
     provider = factory(config.provider)
 
     try:
-        runtime = AgentRuntime(provider, config.provider.model)
+        runtime = AgentRuntime(
+            provider,
+            config.provider.model,
+            max_steps=config.max_steps,
+            event_sink=_ProgressEventSink(sys.stderr),
+            context_budget=ContextBudget(
+                max_tokens=config.max_context_tokens,
+                reserve_tokens=config.reserve_tokens,
+            ),
+        )
+
+        try:
+            session_id, state = _open_session(
+                store,
+                runtime,
+                session_id=args.session,
+                continue_session=args.continue_session,
+                persistent=chat_mode,
+            )
+        except SessionStoreError as exc:
+            print(f"forge: {exc}", file=sys.stderr)
+            return 2
 
         if chat_mode:
-            return _run_chat(runtime)
+            return _run_chat(runtime, store=store, session_id=session_id, state=state)
 
         try:
             prompt = _read_prompt(args)
@@ -214,8 +466,19 @@ def main(
             print("forge: enter a prompt.", file=sys.stderr)
             return 2
 
-        return _report_turn(runtime.run_turn(SessionState(), prompt))
+        try:
+            result = runtime.run_turn(state, prompt)
+        except KeyboardInterrupt:
+            _save_session(store, session_id, state)
+            print(file=sys.stderr)
+            return 130
+        _save_session(store, session_id, state)
+
+        return _report_turn(result)
     finally:
         close = getattr(provider, "close", None)
         if callable(close):
             close()
+
+
+__all__ = ["build_parser", "main", "parse_args"]

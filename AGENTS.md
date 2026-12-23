@@ -80,6 +80,12 @@ uv run pytest
   lifecycle. The registry validates tool-call arguments and turns tool
   failures into error results; the runtime loop records one tool result per
   call and defines when a turn ends (see `runtime/loop.py`).
+- `forge_agent.sessions` owns persistent session storage. The CLI (the
+  composition root) loads/saves sessions and persists every chat turn,
+  including failed or interrupted ones; the runtime itself stays storage-free.
+- `runtime/context.py` owns token estimates, context budgets, and
+  compaction. The loop compacts before each model request and never splits
+  a tool call from its result.
 
 ## Layout
 
@@ -91,6 +97,7 @@ src/forge_agent/
 ├── config.py
 ├── messages.py
 ├── tools.py
+├── sessions.py
 ├── providers/
 │   ├── __init__.py
 │   ├── base.py
@@ -99,6 +106,7 @@ src/forge_agent/
 └── runtime/
     ├── __init__.py
     ├── agent.py
+    ├── context.py
     ├── events.py
     ├── loop.py
     ├── prompts.py
@@ -109,9 +117,11 @@ tests/
 ├── test_config.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
+├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py
 ├── test_runtime.py
+├── test_sessions.py
 └── test_tools.py
 ```
 
