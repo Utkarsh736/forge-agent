@@ -13,8 +13,10 @@ Pre-alpha. Forge has a typed provider boundary, normalized messages and
 responses, an OpenAI-compatible HTTPX adapter, a Groq configuration preset, and
 an in-memory fake provider. The agent runtime keeps conversation history,
 injects an environment-aware system prompt, emits events, and supports both
-one-shot prompts and an interactive chat loop. Tools, persistence, and context
-compaction are not implemented yet.
+one-shot prompts and an interactive chat loop. It can also run model-requested
+tools through a registry and feed the results back to the model, though no
+built-in tools ship yet. Persistence and context compaction are not
+implemented yet.
 
 ## Requirements
 
@@ -92,9 +94,10 @@ Providers implement:
 def generate(request: ModelRequest) -> ModelResponse: ...
 ```
 
-`ModelRequest` carries the model, normalized messages, temperature, and max
-tokens. `ModelResponse` carries the assistant message, finish reason, token
-usage, and optional raw provider metadata. Failures use a typed taxonomy
+`ModelRequest` carries the model, normalized messages, temperature, max
+tokens, and any tool definitions on offer. `ModelResponse` carries the
+assistant message (including any tool calls it requested), finish reason,
+token usage, and optional raw provider metadata. Failures use a typed taxonomy
 (`ProviderAuthError`, `ProviderRateLimitError`, `ProviderTimeoutError`,
 `ProviderResponseError`, `ProviderConnectionError`) so a retry layer can be
 added later without changing the contract.
@@ -112,18 +115,45 @@ response, and returns a `TurnResult`.
 The runtime inserts a system prompt with the working directory, platform, date,
 and Python version. Existing leading system messages are preserved.
 
-Each turn ends with a `StopReason`:
+Each turn ends with a `StopReason`. A turn completes when the provider returns
+an assistant response with no tool calls — it is the presence of tool calls,
+not the `finish_reason` string, that keeps the loop going:
 
 | Reason           | Meaning                                      |
 |------------------|----------------------------------------------|
-| `completed`      | The provider returned a final response       |
-| `max_steps`      | The model-step limit was reached             |
+| `completed`      | The provider returned a response with no tool calls |
+| `max_steps`      | The model-step limit was reached with tool calls still pending |
 | `provider_error` | The provider raised a typed error            |
-| `cancelled`      | The turn was interrupted                     |
+| `cancelled`      | The turn was interrupted (or the cancel event was set) |
 
 Runtime events are emitted to an `EventSink`. The default in-memory sink records
-turn, request, response, and completion events so callers and tests can observe
-the loop without a tool layer.
+turn, request, response, tool-call, and completion events.
+
+### Tools
+
+A tool provides a `ToolDefinition` (name, description, JSON-schema
+parameters) and an `execute(arguments, context)` method returning the text
+the model should see. `FunctionTool` adapts a plain callable, and a
+`ToolRegistry` holds the tools a runtime offers:
+
+```python
+from forge_agent.tools import FunctionTool, ToolRegistry
+
+registry = ToolRegistry(
+    [FunctionTool("echo", lambda args: str(args["text"]), description="Repeat text")]
+)
+runtime = AgentRuntime(provider, model, tools=registry)
+```
+
+When a response requests tool calls, the runtime runs each call in order,
+records one `tool` message per call, and asks the model again with those
+results in history — so history never ends on an unanswered tool call.
+Model output is untrusted: unknown tools, invalid arguments, and tools that
+raise become error tool results the model can see and recover from, while
+cancellation (a set cancel event, `KeyboardInterrupt`, or a tool raising
+`ToolCancelledError`) answers pending calls as cancelled and ends the turn.
+The CLI registers no built-in tools yet; `TurnResult.tool_results` carries
+every result recorded during a turn for callers that do.
 
 ## Project structure
 
@@ -133,7 +163,8 @@ src/forge_agent/
 ├── __main__.py        # python -m forge_agent entry point
 ├── cli.py             # Argument parsing, composition root, exit codes
 ├── config.py          # Pydantic config, presets, env loading
-├── messages.py        # Normalized chat messages
+├── messages.py        # Normalized messages, tool calls, and tool definitions
+├── tools.py           # Tool interface, registry, and result lifecycle
 ├── providers/
 │   ├── __init__.py    # Shared provider exports
 │   ├── base.py        # Provider protocol, models, error taxonomy
@@ -152,8 +183,10 @@ tests/
 ├── test_config.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
+├── test_messages.py
 ├── test_openai_compat.py
-└── test_runtime.py
+├── test_runtime.py
+└── test_tools.py
 ```
 
 ## Development
