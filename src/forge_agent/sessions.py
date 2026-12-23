@@ -138,6 +138,8 @@ class SessionSummary:
 class SessionStore(Protocol):
     """Persistence for session records, keyed by session identifier."""
 
+    def new_id(self) -> str: ...
+
     def save(self, record: SessionRecord) -> SessionRecord: ...
 
     def save_messages(
