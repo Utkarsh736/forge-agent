@@ -16,6 +16,7 @@ from forge_agent.config import (
 )
 from forge_agent.providers import Provider
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
+from forge_agent.providers.retry import RetryingProvider, RetryPolicy
 from forge_agent.runtime import (
     AgentRuntime,
     ContextBudget,
@@ -41,15 +42,21 @@ _MAX_STEPS_MESSAGE = "forge: stopped after reaching the maximum number of steps.
 class _ProgressEventSink:
     """Terminal progress on stderr, keeping stdout for model output.
 
-    Only tool runs/failures and compaction are reported; ordinary model
-    waits stay quiet so one-shot output remains exactly the reply.
+    Only tool runs/failures and compaction are reported on stderr;
+    ordinary model waits stay quiet so one-shot output remains exactly
+    the reply. When a text stream is given (interactive chat), streamed
+    text deltas are written to it as they arrive.
     """
 
-    def __init__(self, stream: TextIO) -> None:
+    def __init__(self, stream: TextIO, text_stream: TextIO | None = None) -> None:
         self._stream = stream
+        self._text_stream = text_stream
 
     def emit(self, event: AgentEvent) -> None:
-        if event.type is EventType.TOOL_CALL_REQUESTED and event.tool_name:
+        if event.type is EventType.TEXT_DELTA and self._text_stream is not None:
+            self._text_stream.write(event.text_delta)
+            self._text_stream.flush()
+        elif event.type is EventType.TOOL_CALL_REQUESTED and event.tool_name:
             print(f"Running {event.tool_name}…", file=self._stream)
         elif event.type is EventType.TOOL_CALL_COMPLETED and event.tool_name:
             if event.tool_status == "error":
@@ -122,6 +129,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         metavar="N",
         help="Override FORGE_RESERVE_TOKENS (tokens held back for the reply)",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        metavar="N",
+        help="Override FORGE_MAX_RETRIES (retries after a transient provider failure)",
     )
     parser.add_argument(
         "--provider",
@@ -302,12 +315,23 @@ def _report_turn(result: TurnResult) -> int:
     return 0
 
 
+def _print_usage(result: TurnResult) -> None:
+    parts: list[str] = []
+    if result.usage is not None:
+        parts.append(f"{result.usage.total_tokens} tokens")
+    if result.duration_seconds > 0:
+        parts.append(f"{result.duration_seconds:.2f}s")
+    if parts:
+        print(f"forge: {', '.join(parts)}", file=sys.stderr)
+
+
 def _run_chat(
     runtime: AgentRuntime,
     *,
     store: SessionStore,
     session_id: str | None,
     state: SessionState,
+    streamed: bool = False,
 ) -> int:
     """Run the interactive chat loop until the user exits or input ends.
 
@@ -357,6 +381,8 @@ def _run_chat(
             continue
         _save_session(store, session_id, state)
 
+        if streamed:
+            print()  # terminate the streamed partial line
         if result.stop_reason is StopReason.PROVIDER_ERROR:
             print(
                 f"forge: {result.error or 'provider request failed'}",
@@ -364,11 +390,13 @@ def _run_chat(
             )
             continue
         if result.stop_reason is StopReason.CANCELLED:
-            print()
+            if not streamed:
+                print()
             continue
 
-        if result.message is not None:
+        if not streamed and result.message is not None:
             print(result.message.content)
+        _print_usage(result)
         if result.stop_reason is StopReason.MAX_STEPS:
             print(_MAX_STEPS_MESSAGE, file=sys.stderr)
 
@@ -418,6 +446,7 @@ def main(
             max_steps=args.max_steps,
             max_context_tokens=args.max_context_tokens,
             reserve_tokens=args.reserve_tokens,
+            max_retries=args.max_retries,
         )
     except ConfigError as exc:
         print(f"forge: {exc}", file=sys.stderr)
@@ -427,18 +456,26 @@ def main(
         store = FileSessionStore(config.sessions_dir)
 
     factory = provider_factory or _default_provider_factory
-    provider = factory(config.provider)
+    inner_provider = factory(config.provider)
+    provider = RetryingProvider(
+        inner_provider,
+        RetryPolicy(max_attempts=config.max_retries + 1),
+    )
+    streaming = chat_mode and callable(getattr(inner_provider, "stream", None))
 
     try:
         runtime = AgentRuntime(
             provider,
             config.provider.model,
             max_steps=config.max_steps,
-            event_sink=_ProgressEventSink(sys.stderr),
+            event_sink=_ProgressEventSink(
+                sys.stderr, sys.stdout if streaming else None
+            ),
             context_budget=ContextBudget(
                 max_tokens=config.max_context_tokens,
                 reserve_tokens=config.reserve_tokens,
             ),
+            streaming=streaming,
         )
 
         try:
@@ -454,7 +491,13 @@ def main(
             return 2
 
         if chat_mode:
-            return _run_chat(runtime, store=store, session_id=session_id, state=state)
+            return _run_chat(
+                runtime,
+                store=store,
+                session_id=session_id,
+                state=state,
+                streamed=streaming,
+            )
 
         try:
             prompt = _read_prompt(args)
