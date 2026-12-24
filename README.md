@@ -10,8 +10,8 @@ executing tools, managing sessions, and performing multi-step tasks.
 ## Status
 
 Pre-alpha. Forge has a typed provider boundary, normalized messages and
-responses, an OpenAI-compatible HTTPX adapter, a Groq configuration preset, and
-an in-memory fake provider. The agent runtime keeps conversation history,
+responses, an OpenAI-compatible HTTPX adapter, Groq and local (Ollama)
+configuration presets, and an in-memory fake provider. The agent runtime keeps conversation history,
 injects an environment-aware system prompt, emits events, and supports both
 one-shot prompts and an interactive chat loop. It can also run model-requested
 tools through a registry and feed the results back to the model, though no
@@ -24,7 +24,8 @@ configurable token budget. See [Local workflow](#local-workflow).
 - Python 3.12 or newer
 - [uv](https://docs.astral.sh/uv/)
 - An OpenAI-compatible provider API key (the default preset is
-  [Groq](https://console.groq.com/keys))
+  [Groq](https://console.groq.com/keys)), or a local Ollama server with no
+  key at all
 
 ## Quickstart
 
@@ -50,27 +51,37 @@ Configuration is loaded once at the CLI composition root. Values are resolved
 in this order:
 
 1. CLI flags (`--provider`, `--base-url`, `--api-key`, `--model`, `--timeout`,
-   `--max-steps`, `--max-context-tokens`, `--reserve-tokens`, `--sessions-dir`)
+   `--max-retries`, `--max-steps`, `--max-context-tokens`, `--reserve-tokens`,
+   `--sessions-dir`)
 2. Exported environment variables
 3. Values in `.env`
 4. Preset or built-in defaults
 
 | Variable         | Required | Default | Description                              |
 |------------------|----------|---------|------------------------------------------|
-| `FORGE_PROVIDER` | No       | `groq`  | Provider preset name                     |
+| `FORGE_PROVIDER` | No       | `groq`  | Provider preset name (`groq`, `ollama`)  |
 | `FORGE_BASE_URL` | No       | preset  | OpenAI-compatible API root               |
-| `GROQ_API_KEY`   | Yes      | —       | API key for the `groq` preset            |
-| `GROQ_MODEL`     | Yes      | —       | Model identifier for the `groq` preset   |
-| `GROQ_TIMEOUT`   | No       | `60`    | Request timeout in seconds               |
+| `FORGE_API_KEY`  | preset   | —       | Provider-neutral API key                 |
+| `FORGE_MODEL`    | preset   | —       | Provider-neutral model identifier        |
+| `FORGE_TIMEOUT`  | No       | `60`    | Provider-neutral request timeout (seconds) |
+| `FORGE_MAX_RETRIES` | No    | `2`     | Retries after a transient provider failure |
+| `GROQ_API_KEY` / `GROQ_MODEL` / `GROQ_TIMEOUT` | preset | — | Legacy Groq-specific names, still honored |
+| `OLLAMA_MODEL` / `OLLAMA_API_KEY` / `OLLAMA_TIMEOUT` | No | `llama3.2` model | Legacy/local preset-specific names, still honored |
 | `FORGE_SESSIONS_DIR` | No | XDG default | Directory holding persistent sessions |
 | `FORGE_MAX_STEPS` | No      | `8`     | Model steps allowed per turn             |
 | `FORGE_MAX_CONTEXT_TOKENS` | No | unset (unlimited) | Estimated context budget |
 | `FORGE_RESERVE_TOKENS` | No | `0`     | Tokens held back from the context budget for the reply |
 
 `FORGE_BASE_URL` should be the API root without `/chat/completions`; Forge adds
-the chat-completions path. Groq is a preset in `config.py`, not a special case
-in the provider adapter: `OpenAICompatibleProvider` can talk to any
-OpenAI-compatible endpoint.
+the chat-completions path. Presets live in `config.py`, not in the provider
+adapter: `OpenAICompatibleProvider` can talk to any OpenAI-compatible endpoint.
+Provider settings are provider-neutral first — `FORGE_API_KEY`, `FORGE_MODEL`,
+and `FORGE_TIMEOUT` win over preset-specific names such as `GROQ_API_KEY` or
+`OLLAMA_MODEL`, which remain supported for compatibility. The `ollama` preset
+points at a local server (`http://localhost:11434/v1`), requires no API key,
+and defaults to the `llama3.2` model; run `ollama serve` and `ollama pull
+llama3.2` (or set `FORGE_MODEL` to another pulled model), then use
+`FORGE_PROVIDER=ollama uv run forge chat`.
 
 Missing or blank credentials produce a clear error and a non-zero exit code.
 `forge --help` lists all available flags.
@@ -105,11 +116,31 @@ tokens, and any tool definitions on offer. `ModelResponse` carries the
 assistant message (including any tool calls it requested), finish reason,
 token usage, and optional raw provider metadata. Failures use a typed taxonomy
 (`ProviderAuthError`, `ProviderRateLimitError`, `ProviderTimeoutError`,
-`ProviderResponseError`, `ProviderConnectionError`) so a retry layer can be
-added later without changing the contract.
+`ProviderResponseError`, `ProviderConnectionError`), preserving `status_code`
+and `retry_after` for the retry layer.
+
+The CLI wraps the provider in `RetryingProvider` (`providers/retry.py`):
+transient failures (rate limit, timeout, connection, HTTP 408/409/425/429
+and 5xx) are retried a bounded number of times (`FORGE_MAX_RETRIES`, default
+2 retries), honoring the provider's `Retry-After` hint and otherwise backing
+off exponentially with a capped delay. Auth and other client errors fail
+immediately, and cancellation is never swallowed.
+
+Providers may also implement `stream(request) -> Iterator[StreamChunk]`;
+`assemble_stream` folds chunks (including fragmented tool calls) into the
+equivalent `ModelResponse`. Interactive chat enables streaming when the
+underlying provider supports it, printing text as it arrives; one-shot
+prompts always use `generate` so their output stays a single clean reply.
+The runtime tracks aggregated token usage and total provider request
+duration on every `TurnResult` (`usage`, `duration_seconds`), and chat
+prints a one-line summary (`forge: 42 tokens, 0.42s`) after each turn the
+provider answered.
 
 Tests use `providers/fake.py` and `httpx.MockTransport`; they never require an
-API key or network access. The live smoke test is opt-in.
+API key or network access. `tests/test_provider_conformance.py` runs one
+contract (text, tool calls, request shape, streaming, rate-limit errors)
+against the fake, the HTTP adapter, and the retrying wrapper. The live smoke
+test is opt-in.
 
 ## Agent runtime
 
@@ -133,7 +164,8 @@ not the `finish_reason` string, that keeps the loop going:
 | `cancelled`      | The turn was interrupted (or the cancel event was set) |
 
 Runtime events are emitted to an `EventSink`. The default in-memory sink records
-turn, request, response, tool-call, compaction, and completion events. The CLI
+turn, request, response, streamed text deltas, tool-call, compaction, and
+completion events. The CLI
 uses a stderr sink that reports tool runs/failures and compaction while
 keeping stdout reserved for model output, so one-shot answers stay clean.
 
@@ -218,6 +250,7 @@ src/forge_agent/
 │   ├── __init__.py    # Shared provider exports
 │   ├── base.py        # Provider protocol, models, error taxonomy
 │   ├── fake.py        # Scripted fake provider
+│   ├── retry.py       # Bounded retry policy wrapper
 │   └── openai_compat.py  # HTTPX adapter for OpenAI-compatible APIs
 └── runtime/
     ├── __init__.py    # Runtime exports
@@ -236,6 +269,8 @@ tests/
 ├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py
+├── test_provider_conformance.py
+├── test_retry.py
 ├── test_runtime.py
 ├── test_sessions.py
 └── test_tools.py

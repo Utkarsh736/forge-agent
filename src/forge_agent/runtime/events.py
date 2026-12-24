@@ -16,6 +16,7 @@ class EventType(StrEnum):
     TURN_STARTED = "turn_started"
     MODEL_REQUEST = "model_request"
     MODEL_RESPONSE = "model_response"
+    TEXT_DELTA = "text_delta"
     TOOL_CALL_REQUESTED = "tool_call_requested"
     TOOL_CALL_COMPLETED = "tool_call_completed"
     CONTEXT_COMPACTED = "context_compacted"
@@ -44,6 +45,7 @@ class AgentEvent:
     compacted_messages: int = 0
     context_tokens_before: int | None = None
     context_tokens_after: int | None = None
+    text_delta: str = ""
 
     @property
     def kind(self) -> EventType:

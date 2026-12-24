@@ -25,7 +25,8 @@ on the next step, subject to the step budget.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -36,6 +37,9 @@ from forge_agent.providers.base import (
     Provider,
     ProviderError,
     ProviderResponseError,
+    StreamChunk,
+    Usage,
+    assemble_stream,
 )
 from forge_agent.runtime.context import (
     ContextBudget,
@@ -68,7 +72,9 @@ class TurnResult:
 
     ``response`` contains the final provider response when one was received,
     and ``tool_results`` every tool result recorded during the turn, in the
-    order the calls were made.
+    order the calls were made. ``usage`` aggregates provider-reported token
+    usage across all model steps, and ``duration_seconds`` sums the time
+    spent inside provider calls (including failed attempts).
     """
 
     stop_reason: StopReason
@@ -76,6 +82,8 @@ class TurnResult:
     error: ProviderError | None = None
     steps: int = 0
     tool_results: tuple[ToolResult, ...] = field(default_factory=tuple)
+    usage: Usage | None = None
+    duration_seconds: float = 0.0
 
     @property
     def message(self) -> Message | None:
@@ -109,6 +117,8 @@ def run_model_loop(
     cancel_event: threading.Event | None = None,
     context_budget: ContextBudget | None = None,
     summarizer: Summarizer | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    streaming: bool = False,
 ) -> TurnResult:
     """Run model steps (and any tools they request) until the turn ends."""
     if max_steps < 0:
@@ -122,6 +132,8 @@ def run_model_loop(
 
     last_response: ModelResponse | None = None
     all_results: list[ToolResult] = []
+    total_usage: Usage | None = None
+    duration_seconds = 0.0
 
     for step in range(1, max_steps + 1):
         if context.cancelled:
@@ -131,6 +143,8 @@ def run_model_loop(
                 steps=step - 1,
                 response=last_response,
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
 
         _compact(state, context_budget, summarizer, event_sink, step)
@@ -144,24 +158,32 @@ def run_model_loop(
             tools=registry.definitions(),
         )
 
+        started = clock()
         try:
-            response = provider.generate(request)
+            response = _generate(provider, request, event_sink, step, streaming)
         except ProviderError as exc:
+            duration_seconds += clock() - started
             return _finish(
                 event_sink,
                 stop_reason=StopReason.PROVIDER_ERROR,
                 steps=step,
                 error=exc,
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
         except KeyboardInterrupt:
+            duration_seconds += clock() - started
             return _finish(
                 event_sink,
                 stop_reason=StopReason.CANCELLED,
                 steps=step,
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
         except Exception as exc:  # a misbehaving provider must not crash the turn
+            duration_seconds += clock() - started
             return _finish(
                 event_sink,
                 stop_reason=StopReason.PROVIDER_ERROR,
@@ -170,7 +192,11 @@ def run_model_loop(
                     f"Provider failed unexpectedly: {exc.__class__.__name__}: {exc}"
                 ),
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
+        duration_seconds += clock() - started
+        total_usage = _merge_usage(total_usage, response.usage)
 
         state.append(response.message)
         last_response = response
@@ -190,6 +216,8 @@ def run_model_loop(
                 steps=step,
                 response=response,
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
 
         results, cancelled = _execute_tool_calls(
@@ -209,6 +237,8 @@ def run_model_loop(
                 steps=step,
                 response=response,
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
 
         if step == max_steps:
@@ -218,6 +248,8 @@ def run_model_loop(
                 steps=step,
                 response=response,
                 tool_results=all_results,
+                usage=total_usage,
+                duration_seconds=duration_seconds,
             )
 
     return _finish(
@@ -226,7 +258,44 @@ def run_model_loop(
         steps=max_steps,
         response=last_response,
         tool_results=all_results,
+        usage=total_usage,
+        duration_seconds=duration_seconds,
     )
+
+
+def _generate(
+    provider: Provider,
+    request: ModelRequest,
+    event_sink: EventSink,
+    step: int,
+    streaming: bool,
+) -> ModelResponse:
+    stream = getattr(provider, "stream", None)
+    if streaming and callable(stream):
+        try:
+            return _collect_stream(stream(request), event_sink, step)
+        except NotImplementedError:
+            pass  # provider advertises stream() but does not implement it
+    return provider.generate(request)
+
+
+def _collect_stream(
+    chunks: Iterator[StreamChunk],
+    event_sink: EventSink,
+    step: int,
+) -> ModelResponse:
+    collected: list[StreamChunk] = []
+    for chunk in chunks:
+        collected.append(chunk)
+        if chunk.content:
+            event_sink.emit(
+                AgentEvent(
+                    type=EventType.TEXT_DELTA,
+                    step=step,
+                    text_delta=chunk.content,
+                )
+            )
+    return assemble_stream(collected)
 
 
 def _compact(
@@ -304,6 +373,23 @@ def _execute_tool_calls(
     return results, cancelled
 
 
+def _merge_usage(current: Usage | None, new: Usage | None) -> Usage | None:
+    if new is None:
+        return current
+    new_total = new.total_tokens or (new.prompt_tokens + new.completion_tokens)
+    if current is None:
+        return Usage(
+            prompt_tokens=new.prompt_tokens,
+            completion_tokens=new.completion_tokens,
+            total_tokens=new_total,
+        )
+    return Usage(
+        prompt_tokens=current.prompt_tokens + new.prompt_tokens,
+        completion_tokens=current.completion_tokens + new.completion_tokens,
+        total_tokens=current.total_tokens + new_total,
+    )
+
+
 def _finish(
     event_sink: EventSink,
     *,
@@ -312,6 +398,8 @@ def _finish(
     response: ModelResponse | None = None,
     error: ProviderError | None = None,
     tool_results: Iterable[ToolResult] = (),
+    usage: Usage | None = None,
+    duration_seconds: float = 0.0,
 ) -> TurnResult:
     results = tuple(tool_results)
     event_sink.emit(
@@ -329,6 +417,8 @@ def _finish(
         error=error,
         steps=steps,
         tool_results=results,
+        usage=usage,
+        duration_seconds=duration_seconds,
     )
 
 

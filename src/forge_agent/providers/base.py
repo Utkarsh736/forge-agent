@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -94,6 +95,73 @@ class ModelResponse(BaseModel):
         return self.message.tool_calls
 
 
+class ToolCallDelta(BaseModel):
+    """One streamed fragment of a tool call, identified by ``index``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    index: int = Field(ge=0)
+    id: str | None = None
+    name: str | None = None
+    arguments: str = ""
+
+
+class StreamChunk(BaseModel):
+    """One streamed piece of a response; see :func:`assemble_stream`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content: str = ""
+    tool_calls: tuple[ToolCallDelta, ...] = ()
+    finish_reason: str | None = None
+    usage: Usage | None = None
+
+
+def assemble_stream(chunks: Iterable[StreamChunk]) -> ModelResponse:
+    """Fold streamed chunks into the equivalent complete response.
+
+    Content deltas concatenate; tool-call deltas accumulate by index with
+    argument fragments joined in arrival order.
+    """
+    content_parts: list[str] = []
+    calls: dict[int, list[Any]] = {}
+    finish_reason: str | None = None
+    usage: Usage | None = None
+
+    for chunk in chunks:
+        content_parts.append(chunk.content)
+        if chunk.finish_reason is not None:
+            finish_reason = chunk.finish_reason
+        if chunk.usage is not None:
+            usage = chunk.usage
+        for delta in chunk.tool_calls:
+            entry = calls.setdefault(delta.index, [None, None, []])
+            if delta.id is not None:
+                entry[0] = delta.id
+            if delta.name is not None:
+                entry[1] = delta.name
+            entry[2].append(delta.arguments)
+
+    tool_calls: list[ToolCall] = []
+    for index in sorted(calls):
+        call_id, name, parts = calls[index]
+        if not call_id or not name:
+            raise ProviderResponseError(
+                f"Streamed tool call at index {index} is missing its id or name."
+            )
+        tool_calls.append(ToolCall(id=call_id, name=name, arguments="".join(parts)))
+
+    return ModelResponse(
+        message=Message(
+            role="assistant",
+            content="".join(content_parts),
+            tool_calls=tuple(tool_calls),
+        ),
+        finish_reason=finish_reason,
+        usage=usage,
+    )
+
+
 class Provider(Protocol):
     """Interface implemented by every model provider."""
 
@@ -101,11 +169,18 @@ class Provider(Protocol):
         """Generate a response for a normalized request."""
         ...
 
+    def stream(self, request: ModelRequest) -> Iterator[StreamChunk]:
+        """Yield response chunks; the default is unsupported."""
+        raise NotImplementedError("provider does not support streaming")
+
 
 __all__ = [
     "ModelRequest",
     "ModelResponse",
     "Provider",
+    "StreamChunk",
+    "ToolCallDelta",
+    "assemble_stream",
     "ProviderAuthError",
     "ProviderConnectionError",
     "ProviderError",

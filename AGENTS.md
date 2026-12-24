@@ -86,6 +86,14 @@ uv run pytest
 - `runtime/context.py` owns token estimates, context budgets, and
   compaction. The loop compacts before each model request and never splits
   a tool call from its result.
+- Provider presets (including local ones like `ollama`) are configuration
+  in `config.py`, never special cases in an adapter. Generic `FORGE_*`
+  provider settings win over preset-specific legacy names.
+- `providers/retry.py` owns bounded retries for transient failures,
+  honoring `retry_after`; the CLI composition root wraps the provider in
+  it. Streaming is an optional provider capability (`stream()` yielding
+  chunks, assembled by `assemble_stream`); the loop falls back to
+  `generate` when unsupported, and the CLI streams only in chat.
 
 ## Layout
 
@@ -102,6 +110,7 @@ src/forge_agent/
 │   ├── __init__.py
 │   ├── base.py
 │   ├── fake.py
+│   ├── retry.py
 │   └── openai_compat.py
 └── runtime/
     ├── __init__.py
@@ -120,6 +129,8 @@ tests/
 ├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py
+├── test_provider_conformance.py
+├── test_retry.py
 ├── test_runtime.py
 ├── test_sessions.py
 └── test_tools.py

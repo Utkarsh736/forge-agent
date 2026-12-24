@@ -14,6 +14,7 @@ from forge_agent.providers.base import (
     ModelResponse,
     ProviderError,
     ProviderRateLimitError,
+    Usage,
 )
 from forge_agent.providers.fake import (
     FakeProvider,
@@ -565,6 +566,106 @@ def test_unexpected_provider_exception_becomes_provider_error_result() -> None:
     assert result.error is not None
     assert "kaboom" in str(result.error)
     assert state.messages[-1] == Message(role="user", content="hello")
+
+
+def test_turn_tracks_usage_and_duration_across_steps() -> None:
+    readings = iter([0.0, 1.0, 10.0, 13.5])
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}')],
+                usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            ),
+            text_response(
+                "done",
+                usage=Usage(prompt_tokens=20, completion_tokens=7, total_tokens=0),
+            ),
+        ]
+    )
+    runtime = AgentRuntime(
+        provider,
+        "test-model",
+        system_prompt="test system prompt",
+        tools=ToolRegistry([echo_tool()]),
+        clock=lambda: next(readings),
+    )
+
+    result = runtime.run_turn(SessionState(), "echo hi")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.usage == Usage(
+        prompt_tokens=30, completion_tokens=12, total_tokens=42
+    )
+    assert result.duration_seconds == 1.0 + 3.5
+
+
+def test_streaming_turn_emits_deltas_and_assembles_response() -> None:
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}')]
+            ),
+            text_response("you said hi"),
+        ]
+    )
+    sink = InMemoryEventSink()
+    runtime = AgentRuntime(
+        provider,
+        "test-model",
+        event_sink=sink,
+        system_prompt="test system prompt",
+        tools=ToolRegistry([echo_tool()]),
+        streaming=True,
+    )
+
+    result = runtime.run_turn(SessionState(), "echo hi")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "you said hi"
+    assert [r.content for r in result.tool_results] == ["hi"]
+    deltas = [e.text_delta for e in sink.events if e.type is EventType.TEXT_DELTA]
+    assert deltas == ["you said hi"]
+
+
+def test_streaming_falls_back_when_provider_cannot_stream() -> None:
+    provider = FakeProvider([text_response("plain")])
+
+    class Hybrid:
+        def generate(self, request: ModelRequest) -> ModelResponse:
+            return provider.generate(request)
+
+        def stream(self, request: ModelRequest):  # type: ignore[no-untyped-def]
+            raise NotImplementedError("no streaming here")
+            yield  # pragma: no cover
+
+    runtime = AgentRuntime(
+        Hybrid(),  # type: ignore[arg-type]
+        "test-model",
+        system_prompt="test system prompt",
+        streaming=True,
+    )
+
+    result = runtime.run_turn(SessionState(), "hello")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "plain"
+
+
+def test_failed_turn_still_tracks_duration() -> None:
+    readings = iter([5.0, 7.25])
+    provider = FakeProvider([ProviderError("down")])
+    runtime = AgentRuntime(
+        provider,
+        "test-model",
+        system_prompt="test system prompt",
+        clock=lambda: next(readings),
+    )
+
+    result = runtime.run_turn(SessionState(), "hello")
+
+    assert result.stop_reason is StopReason.PROVIDER_ERROR
+    assert result.duration_seconds == 2.25
+    assert result.usage is None
 
 
 def test_tool_context_is_visible_to_tools() -> None:

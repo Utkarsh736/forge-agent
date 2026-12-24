@@ -142,7 +142,8 @@ def test_missing_credentials_exit_cleanly(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == (
-        "forge: GROQ_API_KEY is not set. Add GROQ_API_KEY=... to .env or export it.\n"
+        "forge: GROQ_API_KEY is not set. Add FORGE_API_KEY=... or "
+        "GROQ_API_KEY=... to .env or export it.\n"
     )
 
 
@@ -455,8 +456,11 @@ def test_budget_flags_are_wired_into_runtime(
 
 def test_progress_sink_reports_tools_and_compaction() -> None:
     stream = io.StringIO()
-    sink = _ProgressEventSink(stream)
+    text_stream = io.StringIO()
+    sink = _ProgressEventSink(stream, text_stream)
 
+    sink.emit(AgentEvent(type=EventType.TEXT_DELTA, text_delta="par"))
+    sink.emit(AgentEvent(type=EventType.TEXT_DELTA, text_delta="tial"))
     sink.emit(AgentEvent(type=EventType.MODEL_REQUEST, step=1))
     sink.emit(AgentEvent(type=EventType.TOOL_CALL_REQUESTED, tool_name="echo"))
     sink.emit(
@@ -469,8 +473,76 @@ def test_progress_sink_reports_tools_and_compaction() -> None:
     )
     sink.emit(AgentEvent(type=EventType.CONTEXT_COMPACTED, compacted_messages=12))
 
+    assert text_stream.getvalue() == "partial"
     output = stream.getvalue()
     assert "Running echo…" in output
     assert "echo failed: boom" in output
     assert "summarized 12 earlier messages" in output
     assert "model" not in output.lower().split("running")[0]
+
+
+def test_transient_provider_failure_is_retried_by_default(
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    from forge_agent.providers.base import ProviderTimeoutError
+
+    fake_provider.responses.extend(
+        [ProviderTimeoutError("slow"), text_response("recovered")]
+    )
+
+    exit_code = main(
+        ["hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 0
+    assert len(fake_provider.requests) == 2
+
+
+def test_max_retries_zero_disables_retries(
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    from forge_agent.providers.base import ProviderTimeoutError
+
+    fake_provider.responses.extend(
+        [ProviderTimeoutError("slow"), text_response("never reached")]
+    )
+
+    exit_code = main(
+        ["--max-retries", "0", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 1
+    assert len(fake_provider.requests) == 1
+
+
+def test_chat_streams_text_and_reports_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    from forge_agent.providers.base import Usage
+
+    fake_provider.responses.append(
+        text_response("streamed reply", usage=Usage(total_tokens=42))
+    )
+    inputs = iter(["hello", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(inputs))
+
+    exit_code = main(
+        ["chat"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "streamed reply\n" in captured.out
+    assert "42 tokens" in captured.err
