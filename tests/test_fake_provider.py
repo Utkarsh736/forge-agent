@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 
 from forge_agent.messages import Message, ToolCall
-from forge_agent.providers.base import ModelRequest, ProviderRateLimitError, Usage
+from forge_agent.providers.base import (
+    ModelRequest,
+    ProviderRateLimitError,
+    Usage,
+    assemble_stream,
+)
 from forge_agent.providers.fake import FakeProvider, text_response, tool_call_response
 
 
@@ -47,6 +52,26 @@ def test_fake_provider_can_raise_scripted_errors() -> None:
 
     assert exc_info.value is error
     assert provider.requests == [request]
+
+
+def test_stream_yields_scripted_response_as_chunks() -> None:
+    provider = FakeProvider([text_response("hello", usage=Usage(total_tokens=3))])
+    request = make_request()
+
+    chunks = list(provider.stream(request))
+    assembled = assemble_stream(chunks)
+
+    assert provider.requests == [request]
+    assert assembled.message.content == "hello"
+    assert assembled.finish_reason == "stop"
+    assert assembled.usage == Usage(total_tokens=3)
+
+
+def test_stream_raises_scripted_errors() -> None:
+    provider = FakeProvider([ProviderRateLimitError("slow", status_code=429)])
+
+    with pytest.raises(ProviderRateLimitError):
+        list(provider.stream(make_request()))
 
 
 def test_tool_call_response_preserves_calls() -> None:

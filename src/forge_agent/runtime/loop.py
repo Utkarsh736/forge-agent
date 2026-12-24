@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -37,7 +37,9 @@ from forge_agent.providers.base import (
     Provider,
     ProviderError,
     ProviderResponseError,
+    StreamChunk,
     Usage,
+    assemble_stream,
 )
 from forge_agent.runtime.context import (
     ContextBudget,
@@ -116,6 +118,7 @@ def run_model_loop(
     context_budget: ContextBudget | None = None,
     summarizer: Summarizer | None = None,
     clock: Callable[[], float] = time.monotonic,
+    streaming: bool = False,
 ) -> TurnResult:
     """Run model steps (and any tools they request) until the turn ends."""
     if max_steps < 0:
@@ -157,7 +160,7 @@ def run_model_loop(
 
         started = clock()
         try:
-            response = provider.generate(request)
+            response = _generate(provider, request, event_sink, step, streaming)
         except ProviderError as exc:
             duration_seconds += clock() - started
             return _finish(
@@ -258,6 +261,41 @@ def run_model_loop(
         usage=total_usage,
         duration_seconds=duration_seconds,
     )
+
+
+def _generate(
+    provider: Provider,
+    request: ModelRequest,
+    event_sink: EventSink,
+    step: int,
+    streaming: bool,
+) -> ModelResponse:
+    stream = getattr(provider, "stream", None)
+    if streaming and callable(stream):
+        try:
+            return _collect_stream(stream(request), event_sink, step)
+        except NotImplementedError:
+            pass  # provider advertises stream() but does not implement it
+    return provider.generate(request)
+
+
+def _collect_stream(
+    chunks: Iterator[StreamChunk],
+    event_sink: EventSink,
+    step: int,
+) -> ModelResponse:
+    collected: list[StreamChunk] = []
+    for chunk in chunks:
+        collected.append(chunk)
+        if chunk.content:
+            event_sink.emit(
+                AgentEvent(
+                    type=EventType.TEXT_DELTA,
+                    step=step,
+                    text_delta=chunk.content,
+                )
+            )
+    return assemble_stream(collected)
 
 
 def _compact(

@@ -12,7 +12,7 @@ present, otherwise exponential backoff, always capped at ``max_delay``.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Self
 
@@ -21,6 +21,7 @@ from forge_agent.providers.base import (
     ModelResponse,
     Provider,
     ProviderError,
+    StreamChunk,
 )
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429})
@@ -100,6 +101,37 @@ class RetryingProvider:
                 delay = self.policy.delay_for(attempt, exc)
                 if delay > 0:
                     self._sleep(delay)
+
+    def stream(self, request: ModelRequest) -> Iterator[StreamChunk]:
+        """Stream with retries only before the first chunk is yielded.
+
+        Once output has started, a mid-stream failure propagates instead
+        of restarting (which would duplicate already-shown output).
+        """
+        inner_stream = getattr(self._inner, "stream", None)
+        if not callable(inner_stream):
+            raise NotImplementedError("provider does not support streaming")
+
+        attempt = 0
+        while True:
+            attempt += 1
+            iterator = iter(inner_stream(request))
+            try:
+                first = next(iterator)
+            except StopIteration:
+                return
+            except ProviderError as exc:
+                if attempt >= self.policy.max_attempts or not self.policy.should_retry(
+                    exc
+                ):
+                    raise
+                delay = self.policy.delay_for(attempt, exc)
+                if delay > 0:
+                    self._sleep(delay)
+                continue
+            yield first
+            yield from iterator
+            return
 
     def close(self) -> None:
         close = getattr(self._inner, "close", None)

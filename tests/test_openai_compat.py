@@ -18,6 +18,7 @@ from forge_agent.providers.base import (
     ProviderResponseError,
     ProviderTimeoutError,
     Usage,
+    assemble_stream,
 )
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
 
@@ -408,6 +409,85 @@ def test_malformed_tool_calls_map_to_response_error(tool_calls: Any) -> None:
 
     with pytest.raises(ProviderResponseError, match="unexpected response shape"):
         generate(handler)
+
+
+def sse_payload(lines: list[str]) -> str:
+    return "".join(f"data: {line}\n\n" for line in lines) + "data: [DONE]\n\n"
+
+
+def test_stream_assembles_text_chunks_and_usage() -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(
+            200,
+            content=sse_payload(
+                [
+                    '{"choices": [{"delta": {"content": "Hel"}, "finish_reason": null}]}',
+                    '{"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}]}',
+                    '{"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}',
+                ]
+            ),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(make_config(), client=client)
+        response = assemble_stream(provider.stream(make_request()))
+
+    assert response.message.content == "Hello"
+    assert response.finish_reason == "stop"
+    assert response.usage == Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5)
+    payload = json.loads(captured["request"].content)
+    assert payload["stream"] is True
+    assert payload["stream_options"] == {"include_usage": True}
+
+
+def test_stream_assembles_tool_call_fragments() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=sse_payload(
+                [
+                    '{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": "{\\"text\\":"}}]}, "finish_reason": null}]}',
+                    '{"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": " \\"hi\\"}"}}]}, "finish_reason": "tool_calls"}]}',
+                ]
+            ),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(make_config(), client=client)
+        response = assemble_stream(provider.stream(make_request()))
+
+    assert response.tool_calls == (
+        ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}'),
+    )
+    assert response.finish_reason == "tool_calls"
+
+
+def test_stream_invalid_json_maps_to_response_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content="data: {not-json\n\n")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(make_config(), client=client)
+        with pytest.raises(ProviderResponseError, match="invalid JSON"):
+            list(provider.stream(make_request()))
+
+
+def test_stream_rate_limit_maps_to_rate_limit_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429, headers={"Retry-After": "2"}, json={"error": "limited"}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(make_config(), client=client)
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            list(provider.stream(make_request()))
+
+    assert exc_info.value.retry_after == 2.0
 
 
 def test_context_manager_returns_provider() -> None:

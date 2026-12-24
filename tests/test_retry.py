@@ -169,6 +169,45 @@ def test_jitter_is_applied() -> None:
     assert policy.delay_for(1, ProviderTimeoutError("slow")) == 0.5
 
 
+def test_stream_retries_before_first_chunk() -> None:
+    inner = FakeProvider([ProviderTimeoutError("slow"), text_response("streamed")])
+    sleep = SleepRecorder()
+    provider = RetryingProvider(
+        inner, RetryPolicy(max_attempts=2, base_delay=0.1), sleep=sleep
+    )
+
+    chunks = list(provider.stream(make_request()))
+
+    assert [chunk.content for chunk in chunks] == ["streamed"]
+    assert sleep.delays == [0.1]
+    assert len(inner.requests) == 2
+
+
+def test_stream_does_not_retry_mid_stream() -> None:
+    calls = {"count": 0}
+
+    from forge_agent.providers.base import StreamChunk
+
+    class FailingStream:
+        def stream(self, request):  # type: ignore[no-untyped-def]
+            calls["count"] += 1
+            yield StreamChunk(content="partial")
+            raise ProviderTimeoutError("died mid-stream")
+
+    sleep = SleepRecorder()
+    provider = RetryingProvider(
+        FailingStream(),
+        RetryPolicy(max_attempts=3, base_delay=0.1),
+        sleep=sleep,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ProviderTimeoutError):
+        list(provider.stream(make_request()))
+
+    assert calls["count"] == 1
+    assert sleep.delays == []
+
+
 def test_close_delegates_to_inner() -> None:
     closed: list[bool] = []
 

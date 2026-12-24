@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Self
@@ -20,6 +22,8 @@ from forge_agent.providers.base import (
     ProviderRateLimitError,
     ProviderResponseError,
     ProviderTimeoutError,
+    StreamChunk,
+    ToolCallDelta,
     Usage,
 )
 
@@ -50,6 +54,33 @@ class _OpenAIChoice(BaseModel):
 
 class _OpenAICompletion(BaseModel):
     choices: list[_OpenAIChoice] = Field(min_length=1)
+    usage: Usage | None = None
+
+
+class _OpenAIFunctionDelta(BaseModel):
+    name: str | None = None
+    arguments: str | dict[str, Any] = ""
+
+
+class _OpenAIToolCallDelta(BaseModel):
+    index: int = Field(default=0, ge=0)
+    id: str | None = None
+    function: _OpenAIFunctionDelta | None = None
+
+
+class _OpenAIDelta(BaseModel):
+    content: str | None = None
+    tool_calls: list[_OpenAIToolCallDelta] | None = None
+
+
+class _OpenAIStreamChoice(BaseModel):
+    delta: _OpenAIDelta = Field(default_factory=_OpenAIDelta)
+    finish_reason: str | None = None
+
+
+class _OpenAIStreamChunk(BaseModel):
+    # Usage-only final chunks carry an empty choices list.
+    choices: list[_OpenAIStreamChoice] = Field(default_factory=list)
     usage: Usage | None = None
 
 
@@ -120,6 +151,30 @@ class OpenAICompatibleProvider:
             raw=data,
         )
 
+    def stream(self, request: ModelRequest) -> Iterator[StreamChunk]:
+        """Yield streamed chunks from the configured endpoint (SSE)."""
+        payload = self._build_payload(request)
+        payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
+        try:
+            with self._client.stream(
+                "POST",
+                self._endpoint,
+                headers=self._headers(),
+                json=payload,
+                timeout=self._config.timeout,
+            ) as response:
+                response.raise_for_status()
+                yield from _iter_sse_chunks(response)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError("Provider request timed out.") from exc
+        except httpx.HTTPStatusError as exc:
+            raise _status_error(exc.response) from exc
+        except httpx.RequestError as exc:
+            raise ProviderConnectionError(
+                f"Could not connect to provider: {exc}"
+            ) from exc
+
     def _headers(self) -> dict[str, str]:
         # Local inference servers commonly run without any API key.
         if self._config.api_key is None:
@@ -187,6 +242,51 @@ class OpenAICompatibleProvider:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+
+def _iter_sse_chunks(response: httpx.Response) -> Iterator[StreamChunk]:
+    for line in response.iter_lines():
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:") :].strip()
+        if not data:
+            continue
+        if data == "[DONE]":
+            return
+        try:
+            raw = json.loads(data)
+        except ValueError as exc:
+            raise ProviderResponseError(
+                "Provider returned invalid JSON in its stream."
+            ) from exc
+        try:
+            chunk = _OpenAIStreamChunk.model_validate(raw)
+        except ValidationError as exc:
+            raise ProviderResponseError(
+                "Provider returned an unexpected response shape."
+            ) from exc
+
+        choice = chunk.choices[0] if chunk.choices else None
+        delta = choice.delta if choice is not None else _OpenAIDelta()
+        yield StreamChunk(
+            content=delta.content or "",
+            tool_calls=tuple(
+                ToolCallDelta(
+                    index=call.index,
+                    id=call.id,
+                    name=call.function.name if call.function else None,
+                    arguments=(
+                        call.function.arguments
+                        if call.function is None
+                        or isinstance(call.function.arguments, str)
+                        else json.dumps(call.function.arguments)
+                    ),
+                )
+                for call in delta.tool_calls or ()
+            ),
+            finish_reason=choice.finish_reason if choice is not None else None,
+            usage=chunk.usage,
+        )
 
 
 def _status_error(response: httpx.Response) -> ProviderError:

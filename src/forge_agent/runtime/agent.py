@@ -51,6 +51,7 @@ class AgentRuntime:
         context_budget: ContextBudget | None = None,
         summarizer: Summarizer | None = None,
         clock: Callable[[], float] = time.monotonic,
+        streaming: bool = False,
     ) -> None:
         if max_steps < 0:
             raise ValueError("max_steps must be zero or greater")
@@ -75,6 +76,7 @@ class AgentRuntime:
         self.context_budget = context_budget
         self.summarizer = summarizer
         self.clock = clock
+        self.streaming = streaming
 
     def start_session(self) -> SessionState:
         """Create a session with the system prompt already in place."""
@@ -136,6 +138,7 @@ class AgentRuntime:
             context_budget=self.context_budget,
             summarizer=self.summarizer,
             clock=self.clock,
+            streaming=self.streaming,
         )
 
     @property

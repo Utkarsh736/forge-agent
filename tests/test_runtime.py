@@ -599,6 +599,58 @@ def test_turn_tracks_usage_and_duration_across_steps() -> None:
     assert result.duration_seconds == 1.0 + 3.5
 
 
+def test_streaming_turn_emits_deltas_and_assembles_response() -> None:
+    provider = FakeProvider(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}')]
+            ),
+            text_response("you said hi"),
+        ]
+    )
+    sink = InMemoryEventSink()
+    runtime = AgentRuntime(
+        provider,
+        "test-model",
+        event_sink=sink,
+        system_prompt="test system prompt",
+        tools=ToolRegistry([echo_tool()]),
+        streaming=True,
+    )
+
+    result = runtime.run_turn(SessionState(), "echo hi")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "you said hi"
+    assert [r.content for r in result.tool_results] == ["hi"]
+    deltas = [e.text_delta for e in sink.events if e.type is EventType.TEXT_DELTA]
+    assert deltas == ["you said hi"]
+
+
+def test_streaming_falls_back_when_provider_cannot_stream() -> None:
+    provider = FakeProvider([text_response("plain")])
+
+    class Hybrid:
+        def generate(self, request: ModelRequest) -> ModelResponse:
+            return provider.generate(request)
+
+        def stream(self, request: ModelRequest):  # type: ignore[no-untyped-def]
+            raise NotImplementedError("no streaming here")
+            yield  # pragma: no cover
+
+    runtime = AgentRuntime(
+        Hybrid(),  # type: ignore[arg-type]
+        "test-model",
+        system_prompt="test system prompt",
+        streaming=True,
+    )
+
+    result = runtime.run_turn(SessionState(), "hello")
+
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.content == "plain"
+
+
 def test_failed_turn_still_tracks_duration() -> None:
     readings = iter([5.0, 7.25])
     provider = FakeProvider([ProviderError("down")])
