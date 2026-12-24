@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from datetime import date
 from pathlib import Path
 
@@ -49,6 +50,7 @@ class AgentRuntime:
         cancel_event: threading.Event | None = None,
         context_budget: ContextBudget | None = None,
         summarizer: Summarizer | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_steps < 0:
             raise ValueError("max_steps must be zero or greater")
@@ -72,6 +74,7 @@ class AgentRuntime:
         self.cancel_event = cancel_event
         self.context_budget = context_budget
         self.summarizer = summarizer
+        self.clock = clock
 
     def start_session(self) -> SessionState:
         """Create a session with the system prompt already in place."""
@@ -132,6 +135,7 @@ class AgentRuntime:
             else self.cancel_event,
             context_budget=self.context_budget,
             summarizer=self.summarizer,
+            clock=self.clock,
         )
 
     @property
