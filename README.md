@@ -126,7 +126,9 @@ and 5xx) are retried a bounded number of times (`FORGE_MAX_RETRIES`, default
 off exponentially with a capped delay. Auth and other client errors fail
 immediately, and cancellation is never swallowed.
 
-Providers may also implement `stream(request) -> Iterator[StreamChunk]`;
+Providers may also implement the separate `StreamingProvider` protocol
+(`stream(request) -> Iterator[StreamChunk]`) — streaming is an optional
+capability, not part of the base `Provider` contract;
 `assemble_stream` folds chunks (including fragmented tool calls) into the
 equivalent `ModelResponse`. Interactive chat enables streaming when the
 underlying provider supports it, printing text as it arrives; one-shot
@@ -203,7 +205,9 @@ runtime = AgentRuntime(provider, model, tools=registry)
 When a response requests tool calls, the runtime runs each call in order,
 records one `tool` message per call, and asks the model again with those
 results in history — so history never ends on an unanswered tool call.
-Model output is untrusted: unknown tools, invalid arguments, and tools that
+Model output is untrusted: arguments are validated against each tool's
+declared schema (required fields, types, enums, bounds, nested
+objects/arrays) before dispatch, and unknown tools, invalid arguments, and tools that
 raise become error tool results the model can see and recover from, while
 cancellation (a set cancel event, `KeyboardInterrupt`, or a tool raising
 `ToolCancelledError`) answers pending calls as cancelled and ends the turn.

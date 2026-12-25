@@ -65,7 +65,7 @@ class RetryPolicy:
                 self.base_delay * self.multiplier ** max(0, attempt - 1),
             )
         if self.jitter is not None:
-            delay = max(0.0, self.jitter(delay))
+            delay = min(self.max_delay, max(0.0, self.jitter(delay)))
         return delay
 
 

@@ -10,6 +10,7 @@ from forge_agent.providers.base import (
     ProviderRateLimitError,
     ProviderResponseError,
     ProviderTimeoutError,
+    StreamingProvider,
     Usage,
 )
 from forge_agent.providers.retry import RetryingProvider, RetryPolicy
@@ -24,6 +25,7 @@ __all__ = [
     "ProviderRateLimitError",
     "ProviderResponseError",
     "ProviderTimeoutError",
+    "StreamingProvider",
     "RetryingProvider",
     "RetryPolicy",
     "Usage",

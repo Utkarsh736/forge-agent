@@ -16,6 +16,7 @@ from forge_agent.messages import Message, ToolCall, ToolDefinition
 from forge_agent.providers.base import (
     ModelRequest,
     ProviderRateLimitError,
+    StreamingProvider,
     Usage,
     assemble_stream,
 )
@@ -115,6 +116,15 @@ def sent_requests(kind: str, provider: Any, captured: list[Any]) -> list[Any]:
         return [json.loads(request.content) for request in captured]
     inner = provider.inner if isinstance(provider, RetryingProvider) else provider
     return inner.requests
+
+
+def test_streaming_is_a_separate_optional_capability() -> None:
+    class GenerateOnly:
+        def generate(self, request: ModelRequest):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+    assert isinstance(FakeProvider(), StreamingProvider)
+    assert not isinstance(GenerateOnly(), StreamingProvider)
 
 
 @pytest.mark.parametrize("kind", KINDS)

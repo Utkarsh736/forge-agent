@@ -14,7 +14,7 @@ from forge_agent.config import (
     load_env,
     resolve_sessions_dir,
 )
-from forge_agent.providers import Provider
+from forge_agent.providers import Provider, StreamingProvider
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
 from forge_agent.providers.retry import RetryingProvider, RetryPolicy
 from forge_agent.runtime import (
@@ -308,6 +308,8 @@ def _report_turn(result: TurnResult) -> int:
     if result.message is not None:
         print(result.message.content)
 
+    _print_usage(result)
+
     if result.stop_reason is StopReason.MAX_STEPS:
         print(_MAX_STEPS_MESSAGE, file=sys.stderr)
         return 1
@@ -320,7 +322,10 @@ def _print_usage(result: TurnResult) -> None:
     if result.usage is not None:
         parts.append(f"{result.usage.total_tokens} tokens")
     if result.duration_seconds > 0:
-        parts.append(f"{result.duration_seconds:.2f}s")
+        seconds = result.duration_seconds
+        parts.append(
+            f"{seconds:.2f}s" if seconds >= 1 else f"{round(seconds * 1000):.0f}ms"
+        )
     if parts:
         print(f"forge: {', '.join(parts)}", file=sys.stderr)
 
@@ -461,7 +466,7 @@ def main(
         inner_provider,
         RetryPolicy(max_attempts=config.max_retries + 1),
     )
-    streaming = chat_mode and callable(getattr(inner_provider, "stream", None))
+    streaming = chat_mode and isinstance(inner_provider, StreamingProvider)
 
     try:
         runtime = AgentRuntime(

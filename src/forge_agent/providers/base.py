@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -169,15 +169,27 @@ class Provider(Protocol):
         """Generate a response for a normalized request."""
         ...
 
+
+@runtime_checkable
+class StreamingProvider(Protocol):
+    """Optional capability: a provider that can also stream responses.
+
+    Streaming is deliberately not part of :class:`Provider`: a provider
+    conforms with ``generate`` alone, and callers that want streaming
+    check for this protocol (``isinstance(provider, StreamingProvider)``)
+    and fall back to ``generate`` when it is absent.
+    """
+
     def stream(self, request: ModelRequest) -> Iterator[StreamChunk]:
-        """Yield response chunks; the default is unsupported."""
-        raise NotImplementedError("provider does not support streaming")
+        """Yield the response for a request as streamed chunks."""
+        ...
 
 
 __all__ = [
     "ModelRequest",
     "ModelResponse",
     "Provider",
+    "StreamingProvider",
     "StreamChunk",
     "ToolCallDelta",
     "assemble_stream",
