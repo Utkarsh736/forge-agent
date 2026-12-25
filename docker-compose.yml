@@ -1,0 +1,41 @@
+services:
+  api:
+    build: .
+    environment:
+      # Cloud provider (default). For a host-local Ollama instead, set
+      # FORGE_PROVIDER=ollama and FORGE_BASE_URL=http://host.docker.internal:11434/v1
+      # and uncomment extra_hosts below.
+      FORGE_PROVIDER: ${FORGE_PROVIDER:-groq}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      FORGE_BASE_URL: ${FORGE_BASE_URL:-}
+      FORGE_DATABASE_URL: postgresql://forge:${POSTGRES_PASSWORD:-forge}@db:5432/forge
+      FORGE_HOST: "0.0.0.0"
+      FORGE_PORT: "8000"
+      # Set to require `Authorization: Bearer <token>` on API endpoints
+      # (health checks stay open). Strongly recommended for any non-local bind.
+      FORGE_API_TOKEN: ${FORGE_API_TOKEN:-}
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: forge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-forge}
+      POSTGRES_DB: forge
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forge -d forge"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
