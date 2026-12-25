@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from forge_agent.messages import Message
+from forge_agent.observability import record_turn, span
 from forge_agent.providers.base import Provider
 from forge_agent.runtime.context import ContextBudget, Summarizer
 from forge_agent.runtime.events import (
@@ -123,23 +124,41 @@ class AgentRuntime:
             AgentEvent(type=EventType.TURN_STARTED, message=user_message)
         )
 
-        return run_model_loop(
-            self.provider,
-            state,
-            model=self.model,
-            max_steps=self.max_steps,
-            event_sink=self.event_sink,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-            tools=self.tools,
-            cancel_event=cancel_event
-            if cancel_event is not None
-            else self.cancel_event,
-            context_budget=self.context_budget,
-            summarizer=self.summarizer,
-            clock=self.clock,
-            streaming=self.streaming,
+        with span("forge.turn", {"forge.model": self.model}) as turn_span:
+            result = run_model_loop(
+                self.provider,
+                state,
+                model=self.model,
+                max_steps=self.max_steps,
+                event_sink=self.event_sink,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+                tools=self.tools,
+                cancel_event=cancel_event
+                if cancel_event is not None
+                else self.cancel_event,
+                context_budget=self.context_budget,
+                summarizer=self.summarizer,
+                clock=self.clock,
+                streaming=self.streaming,
+            )
+            turn_span.set_attributes(
+                {
+                    "forge.stop_reason": result.stop_reason.value,
+                    "forge.steps": result.steps,
+                    "forge.duration_seconds": result.duration_seconds,
+                    "forge.total_tokens": result.usage.total_tokens
+                    if result.usage is not None
+                    else -1,
+                }
+            )
+        record_turn(
+            stop_reason=result.stop_reason.value,
+            steps=result.steps,
+            duration_seconds=result.duration_seconds,
+            total_tokens=result.usage.total_tokens if result.usage else None,
         )
+        return result
 
     @property
     def events(self) -> tuple[AgentEvent, ...]:
