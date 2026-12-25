@@ -126,7 +126,9 @@ and 5xx) are retried a bounded number of times (`FORGE_MAX_RETRIES`, default
 off exponentially with a capped delay. Auth and other client errors fail
 immediately, and cancellation is never swallowed.
 
-Providers may also implement `stream(request) -> Iterator[StreamChunk]`;
+Providers may also implement the separate `StreamingProvider` protocol
+(`stream(request) -> Iterator[StreamChunk]`) — streaming is an optional
+capability, not part of the base `Provider` contract;
 `assemble_stream` folds chunks (including fragmented tool calls) into the
 equivalent `ModelResponse`. Interactive chat enables streaming when the
 underlying provider supports it, printing text as it arrives; one-shot

@@ -38,6 +38,7 @@ from forge_agent.providers.base import (
     ProviderError,
     ProviderResponseError,
     StreamChunk,
+    StreamingProvider,
     Usage,
     assemble_stream,
 )
@@ -270,12 +271,11 @@ def _generate(
     step: int,
     streaming: bool,
 ) -> ModelResponse:
-    stream = getattr(provider, "stream", None)
-    if streaming and callable(stream):
+    if streaming and isinstance(provider, StreamingProvider):
         try:
-            return _collect_stream(stream(request), event_sink, step)
+            return _collect_stream(provider.stream(request), event_sink, step)
         except NotImplementedError:
-            pass  # provider advertises stream() but does not implement it
+            pass  # streaming-capable in shape, but this provider declines
     return provider.generate(request)
 
 

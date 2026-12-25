@@ -14,7 +14,7 @@ from forge_agent.config import (
     load_env,
     resolve_sessions_dir,
 )
-from forge_agent.providers import Provider
+from forge_agent.providers import Provider, StreamingProvider
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
 from forge_agent.providers.retry import RetryingProvider, RetryPolicy
 from forge_agent.runtime import (
@@ -466,7 +466,7 @@ def main(
         inner_provider,
         RetryPolicy(max_attempts=config.max_retries + 1),
     )
-    streaming = chat_mode and callable(getattr(inner_provider, "stream", None))
+    streaming = chat_mode and isinstance(inner_provider, StreamingProvider)
 
     try:
         runtime = AgentRuntime(
