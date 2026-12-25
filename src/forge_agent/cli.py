@@ -8,14 +8,19 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TextIO
 
+from forge_agent.api import AgentService
+from forge_agent.api.http_server import run_server
 from forge_agent.builtin_tools import Workspace, default_tool_registry
 from forge_agent.config import (
     ConfigError,
     ProviderConfig,
     load_config,
     load_env,
+    resolve_database_url,
     resolve_sessions_dir,
 )
+from forge_agent.observability import configure_logging
+from forge_agent.postgres_sessions import PostgresSessionStore
 from forge_agent.providers import Provider, StreamingProvider
 from forge_agent.providers.openai_compat import OpenAICompatibleProvider
 from forge_agent.providers.retry import RetryingProvider, RetryPolicy
@@ -38,6 +43,7 @@ from forge_agent.tools import ToolError
 ProviderFactory = Callable[[ProviderConfig], Provider]
 
 CHAT_COMMAND = "chat"
+SERVE_COMMAND = "serve"
 _EXIT_COMMANDS = frozenset({"/exit", "/quit"})
 _MAX_STEPS_MESSAGE = "forge: stopped after reaching the maximum number of steps."
 
@@ -155,6 +161,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override FORGE_MAX_RETRIES (retries after a transient provider failure)",
     )
     parser.add_argument(
+        "--host",
+        metavar="HOST",
+        help="Override FORGE_HOST (API bind address for `forge serve`)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        metavar="N",
+        help="Override FORGE_PORT (API port for `forge serve`)",
+    )
+    parser.add_argument(
+        "--database-url",
+        metavar="URL",
+        help="Override FORGE_DATABASE_URL/DATABASE_URL (PostgreSQL session store)",
+    )
+    parser.add_argument(
+        "--api-token",
+        metavar="TOKEN",
+        help="Override FORGE_API_TOKEN (bearer token required by the API)",
+    )
+    parser.add_argument(
         "--provider",
         metavar="NAME",
         help="Override FORGE_PROVIDER (provider preset name)",
@@ -202,6 +229,13 @@ def _read_prompt(args: argparse.Namespace) -> str:
         return ""
 
 
+def _is_serve(args: argparse.Namespace) -> bool:
+    if args.prompt and args.prompt[0] == SERVE_COMMAND:
+        args.prompt = args.prompt[1:]
+        return True
+    return False
+
+
 def _is_chat(args: argparse.Namespace) -> bool:
     if args.chat:
         return True
@@ -213,7 +247,18 @@ def _is_chat(args: argparse.Namespace) -> bool:
     return False
 
 
-def _flag_error(args: argparse.Namespace, chat_mode: bool) -> str | None:
+def _flag_error(
+    args: argparse.Namespace, chat_mode: bool, serve_mode: bool = False
+) -> str | None:
+    if serve_mode and (
+        args.prompt
+        or chat_mode
+        or args.session
+        or args.continue_session
+        or args.list_sessions
+        or args.reset_session
+    ):
+        return "`forge serve` cannot be combined with a prompt, chat, --session, --continue, --list-sessions, or --reset-session."
     if args.list_sessions and (
         args.prompt
         or chat_mode
@@ -424,6 +469,15 @@ def _run_chat(
             print(_MAX_STEPS_MESSAGE, file=sys.stderr)
 
 
+def _make_store(
+    environ: Mapping[str, str] | None, args: argparse.Namespace
+) -> SessionStore:
+    database_url = resolve_database_url(environ, args.database_url)
+    if database_url:
+        return PostgresSessionStore(database_url)
+    return FileSessionStore(resolve_sessions_dir(environ, args.sessions_dir))
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -438,19 +492,22 @@ def main(
     environment or session directory.
     """
     args = parse_args(argv)
-    chat_mode = _is_chat(args)
+    serve_mode = _is_serve(args)
+    chat_mode = False if serve_mode else _is_chat(args)
 
     if environ is None:
         load_env()
 
-    error = _flag_error(args, chat_mode)
+    error = _flag_error(args, chat_mode, serve_mode)
     if error is not None:
         print(f"forge: {error}", file=sys.stderr)
         return 2
 
-    store: SessionStore = session_store or FileSessionStore(
-        resolve_sessions_dir(environ, args.sessions_dir)
-    )
+    try:
+        store: SessionStore = session_store or _make_store(environ, args)
+    except SessionStoreError as exc:
+        print(f"forge: {exc}", file=sys.stderr)
+        return 1
 
     if args.list_sessions:
         return _list_sessions(store)
@@ -470,13 +527,25 @@ def main(
             max_context_tokens=args.max_context_tokens,
             reserve_tokens=args.reserve_tokens,
             max_retries=args.max_retries,
+            database_url=args.database_url,
+            api_token=args.api_token,
+            host=args.host,
+            port=args.port,
         )
     except ConfigError as exc:
         print(f"forge: {exc}", file=sys.stderr)
         return 2
 
     if session_store is None:
-        store = FileSessionStore(config.sessions_dir)
+        try:
+            store = (
+                PostgresSessionStore(config.database_url)
+                if config.database_url
+                else FileSessionStore(config.sessions_dir)
+            )
+        except SessionStoreError as exc:
+            print(f"forge: {exc}", file=sys.stderr)
+            return 1
 
     try:
         workspace = Workspace(args.workspace or Path.cwd())
@@ -493,6 +562,33 @@ def main(
     streaming = chat_mode and isinstance(inner_provider, StreamingProvider)
 
     try:
+        if serve_mode:
+            configure_logging()
+            service = AgentService(
+                provider,
+                config.provider.model,
+                store,  # type: ignore[arg-type]
+                max_steps=config.max_steps,
+                tools=default_tool_registry(
+                    workspace,
+                    include_edit=args.enable_edit,
+                    include_run=args.enable_run,
+                ),
+                context_budget=ContextBudget(
+                    max_tokens=config.max_context_tokens,
+                    reserve_tokens=config.reserve_tokens,
+                ),
+            )
+            run_server(
+                service,
+                config.host,
+                config.port,
+                api_token=config.api_token.get_secret_value()
+                if config.api_token is not None
+                else None,
+            )
+            return 0
+
         runtime = AgentRuntime(
             provider,
             config.provider.model,
