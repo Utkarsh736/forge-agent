@@ -101,6 +101,17 @@ uv run pytest
 - Tool argument validation implements a documented JSON-schema subset
   (see README); unsupported keywords are ignored, so keep built-in tool
   schemas inside the subset.
+- `forge_agent.api` is the application boundary: the HTTP layer owns wire
+  formats (JSON/SSE, auth) only, while `AgentService` owns sessions/turns
+  against `Provider` and `SessionRepository` interfaces. Provider-specific
+  logic never enters the API layer.
+- Session storage selection lives in config (`FORGE_DATABASE_URL` selects
+  PostgreSQL; unset means the file store). Both backends implement
+  `SessionRepository` and persist messages plus per-turn audit records.
+- `forge_agent.connectors` defines the connector lifecycle (start/health/
+  stop) for long-lived integrations; `forge_agent.observability` owns
+  structured logs and OpenTelemetry traces/metrics. Operational telemetry
+  is ephemeral — durable audit data belongs in the session repository.
 
 ## Layout
 
@@ -114,6 +125,13 @@ src/forge_agent/
 ├── tools.py
 ├── builtin_tools.py
 ├── sessions.py
+├── postgres_sessions.py
+├── connectors.py
+├── observability.py
+├── api/
+│   ├── __init__.py
+│   ├── service.py
+│   └── http_server.py
 ├── providers/
 │   ├── __init__.py
 │   ├── base.py
@@ -132,13 +150,17 @@ examples/
 └── coding_task.py
 tests/
 ├── conftest.py
+├── test_api.py
 ├── test_builtin_tools.py
 ├── test_cli.py
 ├── test_config.py
+├── test_connectors.py
 ├── test_e2e_coding.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
 ├── test_live_tools.py
+├── test_observability.py
+├── test_postgres_sessions.py
 ├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py
