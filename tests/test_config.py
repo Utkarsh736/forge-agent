@@ -132,6 +132,35 @@ def test_database_url_resolution() -> None:
     assert "postgresql://forge" not in repr(load_config(environ=both))
 
 
+def test_api_server_settings_defaults_and_overrides() -> None:
+    config = load_config(environ=VALID_ENV)
+    assert config.host == "127.0.0.1"
+    assert config.port == 8000
+    assert config.api_token is None
+
+    env_config = load_config(
+        environ={
+            **VALID_ENV,
+            "FORGE_HOST": "0.0.0.0",
+            "FORGE_PORT": "9000",
+            "FORGE_API_TOKEN": "env-token",
+        }
+    )
+    assert env_config.host == "0.0.0.0"
+    assert env_config.port == 9000
+    assert env_config.api_token.get_secret_value() == "env-token"  # type: ignore[union-attr]
+    assert "env-token" not in repr(env_config)
+
+    cli_config = load_config(
+        environ=VALID_ENV, host="localhost", port=7000, api_token="cli-token"
+    )
+    assert cli_config.host == "localhost"
+    assert cli_config.port == 7000
+
+    with pytest.raises(ConfigError, match="FORGE_PORT must be at least 1"):
+        load_config(environ={**VALID_ENV, "FORGE_PORT": "0"})
+
+
 def test_budget_defaults() -> None:
     config = load_config(environ=VALID_ENV)
 
