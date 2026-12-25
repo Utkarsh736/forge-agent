@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TextIO
 
+from forge_agent.builtin_tools import Workspace, default_tool_registry
 from forge_agent.config import (
     ConfigError,
     ProviderConfig,
@@ -31,6 +33,7 @@ from forge_agent.sessions import (
     SessionStore,
     SessionStoreError,
 )
+from forge_agent.tools import ToolError
 
 ProviderFactory = Callable[[ProviderConfig], Provider]
 
@@ -111,6 +114,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--sessions-dir",
         metavar="PATH",
         help="Override FORGE_SESSIONS_DIR (persistent session storage directory)",
+    )
+    parser.add_argument(
+        "--workspace",
+        metavar="PATH",
+        help="Workspace root for built-in tools (default: current directory)",
+    )
+    parser.add_argument(
+        "--enable-edit",
+        action="store_true",
+        help="Register the file editing tools (edit_file, write_file)",
+    )
+    parser.add_argument(
+        "--enable-run",
+        action="store_true",
+        help="Register the command execution tool (run_command)",
     )
     parser.add_argument(
         "--max-steps",
@@ -460,6 +478,12 @@ def main(
     if session_store is None:
         store = FileSessionStore(config.sessions_dir)
 
+    try:
+        workspace = Workspace(args.workspace or Path.cwd())
+    except ToolError as exc:
+        print(f"forge: {exc}", file=sys.stderr)
+        return 2
+
     factory = provider_factory or _default_provider_factory
     inner_provider = factory(config.provider)
     provider = RetryingProvider(
@@ -481,6 +505,11 @@ def main(
                 reserve_tokens=config.reserve_tokens,
             ),
             streaming=streaming,
+            tools=default_tool_registry(
+                workspace,
+                include_edit=args.enable_edit,
+                include_run=args.enable_run,
+            ),
         )
 
         try:

@@ -8,9 +8,9 @@ import pytest
 
 from forge_agent.cli import _ProgressEventSink, main
 from forge_agent.config import ProviderConfig
-from forge_agent.messages import Message
+from forge_agent.messages import Message, ToolCall
 from forge_agent.providers.base import ProviderError, Usage
-from forge_agent.providers.fake import text_response
+from forge_agent.providers.fake import text_response, tool_call_response
 from forge_agent.runtime.events import AgentEvent, EventType
 from forge_agent.sessions import FileSessionStore
 
@@ -68,6 +68,96 @@ def test_one_shot_reports_usage_on_stderr(
     captured = capsys.readouterr()
     assert captured.out == "measured\n"
     assert "42 tokens" in captured.err
+
+
+def test_builtin_read_tools_are_offered_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    fake_provider.responses.extend(
+        [
+            tool_call_response(
+                [ToolCall(id="call-1", name="list_files", arguments="{}")]
+            ),
+            text_response("found notes.txt"),
+        ]
+    )
+
+    exit_code = main(
+        ["what files are here?"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 0
+    tool_names = [tool.name for tool in fake_provider.requests[0].tools]
+    assert tool_names == ["list_files", "read_file", "search_text"]
+
+
+def test_edit_and_run_tools_require_opt_in_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    (tmp_path / "app.py").write_text("old line\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    fake_provider.responses.extend(
+        [
+            tool_call_response(
+                [
+                    ToolCall(
+                        id="call-1",
+                        name="edit_file",
+                        arguments=(
+                            '{"path": "app.py", "old_text": "old line",'
+                            ' "new_text": "new line"}'
+                        ),
+                    )
+                ]
+            ),
+            text_response("edited"),
+        ]
+    )
+
+    exit_code = main(
+        ["--enable-edit", "--enable-run", "fix the line"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 0
+    tool_names = [tool.name for tool in fake_provider.requests[0].tools]
+    assert tool_names == [
+        "list_files",
+        "read_file",
+        "search_text",
+        "edit_file",
+        "write_file",
+        "run_command",
+    ]
+    assert (tmp_path / "app.py").read_text() == "new line\n"
+
+
+def test_invalid_workspace_is_usage_error(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["--workspace", str(tmp_path / "missing"), "hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 2
+    assert "workspace does not exist" in capsys.readouterr().err
+    assert fake_provider.requests == []
 
 
 def test_provider_receives_validated_configuration(
