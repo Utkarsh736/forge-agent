@@ -41,9 +41,9 @@ class _OpenAIToolCall(BaseModel):
 
 
 class _OpenAIMessage(BaseModel):
-    # Nullable but required: providers send null content on tool-call replies,
-    # while a message with no content field at all is a malformed response.
-    content: str | None
+    # Optional and nullable: some providers (e.g. Groq reasoning models)
+    # omit content entirely on tool-call replies.
+    content: str | None = None
     tool_calls: list[_OpenAIToolCall] | None = None
 
 

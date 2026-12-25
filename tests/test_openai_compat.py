@@ -222,7 +222,6 @@ def test_invalid_json_maps_to_response_error() -> None:
         {},
         {"choices": []},
         {"choices": [{}]},
-        {"choices": [{"message": {}}]},
         {"choices": [{"message": {"content": 123}}]},
     ],
 )
@@ -289,6 +288,19 @@ def test_generate_parses_tool_calls_and_null_content() -> None:
         ToolCall(id="call-1", name="echo", arguments='{"text": "hi"}'),
         ToolCall(id="call-2", name="ping", arguments="{}"),
     )
+
+
+def test_generate_parses_tool_calls_without_content_field() -> None:
+    payload = tool_call_payload()
+    del payload["choices"][0]["message"]["content"]
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    response = generate(handler)
+
+    assert response.message.content == ""
+    assert response.tool_calls[0].name == "echo"
 
 
 def test_generate_sends_tools_and_tool_history() -> None:
