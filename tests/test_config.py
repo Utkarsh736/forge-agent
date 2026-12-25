@@ -12,6 +12,7 @@ from forge_agent.config import (
     ProviderConfig,
     default_sessions_dir,
     load_config,
+    resolve_database_url,
     resolve_sessions_dir,
 )
 
@@ -106,6 +107,29 @@ def test_blank_model_is_rejected() -> None:
 def test_invalid_timeout_is_rejected(timeout: str) -> None:
     with pytest.raises(ConfigError, match="GROQ_TIMEOUT must be"):
         load_config(environ={**VALID_ENV, "GROQ_TIMEOUT": timeout})
+
+
+def test_database_url_resolution() -> None:
+    assert load_config(environ=VALID_ENV).database_url is None
+    assert (
+        load_config(
+            environ={**VALID_ENV, "DATABASE_URL": "postgresql://x"}
+        ).database_url
+        == "postgresql://x"
+    )
+    both = {
+        **VALID_ENV,
+        "DATABASE_URL": "postgresql://fallback",
+        "FORGE_DATABASE_URL": "postgresql://forge",
+    }
+    assert load_config(environ=both).database_url == "postgresql://forge"
+    assert (
+        load_config(environ=both, database_url="postgresql://cli").database_url
+        == "postgresql://cli"
+    )
+    assert resolve_database_url({}) is None
+    # credentials never leak into the config repr
+    assert "postgresql://forge" not in repr(load_config(environ=both))
 
 
 def test_budget_defaults() -> None:
