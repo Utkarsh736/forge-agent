@@ -14,8 +14,9 @@ responses, an OpenAI-compatible HTTPX adapter, Groq and local (Ollama)
 configuration presets, and an in-memory fake provider. The agent runtime keeps conversation history,
 injects an environment-aware system prompt, emits events, and supports both
 one-shot prompts and an interactive chat loop. It can also run model-requested
-tools through a registry and feed the results back to the model, though no
-built-in tools ship yet. Chat sessions persist locally and can be resumed,
+tools through a registry and feed the results back to the model, including a
+built-in workspace tool set (file listing/reading/search by default; editing
+and command execution behind explicit opt-in flags). Chat sessions persist locally and can be resumed,
 listed, and reset across runs, and long histories are compacted against a
 configurable token budget. See [Local workflow](#local-workflow).
 
@@ -134,9 +135,9 @@ equivalent `ModelResponse`. Interactive chat enables streaming when the
 underlying provider supports it, printing text as it arrives; one-shot
 prompts always use `generate` so their output stays a single clean reply.
 The runtime tracks aggregated token usage and total provider request
-duration on every `TurnResult` (`usage`, `duration_seconds`), and chat
-prints a one-line summary (`forge: 42 tokens, 0.42s`) after each turn the
-provider answered.
+duration on every `TurnResult` (`usage`, `duration_seconds`), and both chat
+and one-shot prompts print a one-line summary (`forge: 42 tokens, 0.42s`,
+on stderr) after each turn the provider answered.
 
 Tests use `providers/fake.py` and `httpx.MockTransport`; they never require an
 API key or network access. `tests/test_provider_conformance.py` runs one
@@ -211,8 +212,41 @@ objects/arrays) before dispatch, and unknown tools, invalid arguments, and tools
 raise become error tool results the model can see and recover from, while
 cancellation (a set cancel event, `KeyboardInterrupt`, or a tool raising
 `ToolCancelledError`) answers pending calls as cancelled and ends the turn.
-The CLI registers no built-in tools yet; `TurnResult.tool_results` carries
-every result recorded during a turn for callers that do.
+`TurnResult.tool_results` carries every result recorded during a turn.
+
+#### Built-in tools
+
+The CLI registers workspace-confined built-in tools (paths are resolved,
+symlinks included, and anything escaping the workspace root is rejected):
+
+| Tool | Available | Purpose |
+|------|-----------|---------|
+| `list_files` | by default | List a directory, optionally recursively (capped) |
+| `read_file` | by default | Read a UTF-8 text file with line numbers/ranges (size/output capped) |
+| `search_text` | by default | Literal text search across workspace files (capped, skips binary/oversized files) |
+| `edit_file` / `write_file` | `--enable-edit` | Replace one exact occurrence, or create/overwrite a file (atomic writes) |
+| `run_command` | `--enable-run` | Run a shell command in the workspace: timeout, output cap, exit code reported, secret-looking env vars scrubbed, cancellable |
+
+Enablement is the consent mechanism — there are no per-call approval
+prompts, so only pass `--enable-edit`/`--enable-run` in workspaces where
+model-driven edits/commands are acceptable. `--workspace PATH` selects the
+root (default: current directory). `examples/coding_task.py` runs the full
+flow offline against a scripted provider, including recovery from a tool
+error; the same scenario is covered by `tests/test_e2e_coding.py`.
+
+#### Supported tool-schema subset
+
+Argument validation implements a deliberate subset of JSON Schema:
+`type` (a name or list of names; `string`, `integer`, `number`, `boolean`,
+`object`, `array`, `null` — booleans are never integers/numbers), `enum`,
+`required`, `properties`, `additionalProperties` (boolean or schema),
+`items`, `minItems`/`maxItems`, `minLength`/`maxLength`, `pattern`
+(unanchored `re.search`), and `minimum`/`maximum`/`exclusiveMinimum`/
+`exclusiveMaximum`. Everything else — `allOf`/`anyOf`/`oneOf`/`not`,
+`$ref`, `format`, `patternProperties`, `contains`, `multipleOf`, `const`,
+and so on — is **ignored**, so arguments that full JSON Schema would reject
+may still reach a tool that relies on unsupported keywords. Keep tool
+schemas inside the supported subset.
 
 ## Local workflow
 
@@ -239,6 +273,25 @@ and writes nothing. Listing and resetting sessions work without provider
 credentials. Session ids from the CLI are validated so they cannot escape
 the sessions directory.
 
+Verified in a real terminal (Groq): session resume via `--continue`,
+compaction notices under a small context budget, streamed chat output,
+provider failures staying inside the chat loop, and Ctrl-C (exit `130` at
+the prompt, turn cancellation mid-request). Known limitations:
+
+- Token counts are heuristic estimates (~4 chars/token), not provider
+  tokenizer counts, so a budget is approximate; compaction summarizes with
+  a lossy extractive default and may fire on most turns under tight budgets.
+- A single message larger than the whole context budget is kept as-is
+  (budgets are soft at that edge), so requests can still exceed a model's
+  window.
+- Streaming is chat-only and only when the provider supports it; one-shot
+  prompts wait for the full reply.
+- Read/search tools cap file sizes, output, and match counts; search is a
+  literal string match, not regex.
+- There are no per-call approval prompts: `--enable-edit`/`--enable-run`
+  are the consent boundary, and `--enable-run` executes arbitrary shell
+  commands in the workspace.
+
 ## Project structure
 
 ```text
@@ -249,6 +302,7 @@ src/forge_agent/
 ├── config.py          # Pydantic config, presets, env loading
 ├── messages.py        # Normalized messages, tool calls, and tool definitions
 ├── tools.py           # Tool interface, registry, and result lifecycle
+├── builtin_tools.py   # Workspace-confined built-in tools
 ├── sessions.py        # Persistent local sessions (JSON store)
 ├── providers/
 │   ├── __init__.py    # Shared provider exports
@@ -264,12 +318,17 @@ src/forge_agent/
     ├── loop.py        # Model-step loop and stop reasons
     ├── prompts.py     # Environment-aware system prompt
     └── state.py       # SessionState and ConversationState
+examples/
+└── coding_task.py     # Offline end-to-end coding demo (scripted provider)
 tests/
 ├── conftest.py
+├── test_builtin_tools.py
 ├── test_cli.py
 ├── test_config.py
+├── test_e2e_coding.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
+├── test_live_tools.py
 ├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py

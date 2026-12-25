@@ -94,6 +94,13 @@ uv run pytest
   it. Streaming is an optional provider capability (`stream()` yielding
   chunks, assembled by `assemble_stream`); the loop falls back to
   `generate` when unsupported, and the CLI streams only in chat.
+- `forge_agent.builtin_tools` owns the workspace-confined built-in tools.
+  Paths must stay under the workspace root; editing and command tools are
+  registered only when the CLI opts in (`--enable-edit`/`--enable-run`) —
+  never enable them by default.
+- Tool argument validation implements a documented JSON-schema subset
+  (see README); unsupported keywords are ignored, so keep built-in tool
+  schemas inside the subset.
 
 ## Layout
 
@@ -105,6 +112,7 @@ src/forge_agent/
 ├── config.py
 ├── messages.py
 ├── tools.py
+├── builtin_tools.py
 ├── sessions.py
 ├── providers/
 │   ├── __init__.py
@@ -120,12 +128,17 @@ src/forge_agent/
     ├── loop.py
     ├── prompts.py
     └── state.py
+examples/
+└── coding_task.py
 tests/
 ├── conftest.py
+├── test_builtin_tools.py
 ├── test_cli.py
 ├── test_config.py
+├── test_e2e_coding.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
+├── test_live_tools.py
 ├── test_context.py
 ├── test_messages.py
 ├── test_openai_compat.py
