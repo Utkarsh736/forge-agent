@@ -8,6 +8,7 @@ filesystem access.
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -273,10 +274,89 @@ def search_text_tool(workspace: Workspace) -> FunctionTool:
     )
 
 
+def _atomic_write(path: Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def edit_file_tool(workspace: Workspace) -> FunctionTool:
+    """Replace one exact occurrence of text in a workspace file."""
+
+    def run(arguments: Mapping[str, Any]) -> str:
+        target = workspace.resolve(str(arguments["path"]))
+        if not target.is_file():
+            raise ToolError(f"no such file: {arguments['path']}")
+        old_text = str(arguments["old_text"])
+        new_text = str(arguments["new_text"])
+        content = workspace.read_text(target)
+        occurrences = content.count(old_text)
+        if occurrences == 0:
+            raise ToolError(
+                f"old_text not found in {workspace.relative(target)}; file unchanged"
+            )
+        if occurrences > 1:
+            raise ToolError(
+                f"old_text occurs {occurrences} times in "
+                f"{workspace.relative(target)}; include more context to pick "
+                "one occurrence; file unchanged"
+            )
+        _atomic_write(target, content.replace(old_text, new_text, 1))
+        return f"Updated {workspace.relative(target)}."
+
+    return FunctionTool(
+        "edit_file",
+        run,
+        description="Replace one exact occurrence of old_text with new_text in a file.",
+        parameters=_object_schema(
+            {
+                "path": {"type": "string"},
+                "old_text": {"type": "string", "minLength": 1},
+                "new_text": {"type": "string"},
+            },
+            required=["path", "old_text", "new_text"],
+        ),
+    )
+
+
+def write_file_tool(workspace: Workspace) -> FunctionTool:
+    """Create or overwrite a workspace text file."""
+
+    def run(arguments: Mapping[str, Any]) -> str:
+        target = workspace.resolve(str(arguments["path"]))
+        content = str(arguments["content"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, content)
+        return (
+            f"Wrote {workspace.relative(target)} "
+            f"({len(content.encode('utf-8'))} bytes)."
+        )
+
+    return FunctionTool(
+        "write_file",
+        run,
+        description="Create or overwrite a text file in the workspace.",
+        parameters=_object_schema(
+            {"path": {"type": "string"}, "content": {"type": "string"}},
+            required=["path", "content"],
+        ),
+    )
+
+
 def default_tool_registry(
     workspace: Workspace | str | Path | None = None,
+    *,
+    include_edit: bool = False,
 ) -> ToolRegistry:
-    """The default built-in tool set: read-only workspace tools."""
+    """The built-in tool set for a workspace.
+
+    Read-only tools are always included; editing tools are registered
+    only when ``include_edit`` is set.
+    """
     ws = (
         workspace
         if isinstance(workspace, Workspace)
@@ -287,13 +367,17 @@ def default_tool_registry(
         read_file_tool(ws),
         search_text_tool(ws),
     ]
+    if include_edit:
+        tools.extend([edit_file_tool(ws), write_file_tool(ws)])
     return ToolRegistry(tools)
 
 
 __all__ = [
     "Workspace",
     "default_tool_registry",
+    "edit_file_tool",
     "list_files_tool",
     "read_file_tool",
     "search_text_tool",
+    "write_file_tool",
 ]

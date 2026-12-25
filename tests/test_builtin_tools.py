@@ -7,9 +7,11 @@ import pytest
 from forge_agent.builtin_tools import (
     Workspace,
     default_tool_registry,
+    edit_file_tool,
     list_files_tool,
     read_file_tool,
     search_text_tool,
+    write_file_tool,
 )
 from forge_agent.messages import ToolCall
 from forge_agent.tools import ToolError
@@ -106,3 +108,80 @@ def test_individual_tool_factories(workspace: Workspace) -> None:
     assert list_files_tool(workspace).definition.name == "list_files"
     assert read_file_tool(workspace).definition.name == "read_file"
     assert search_text_tool(workspace).definition.name == "search_text"
+    assert edit_file_tool(workspace).definition.name == "edit_file"
+    assert write_file_tool(workspace).definition.name == "write_file"
+
+
+def test_edit_tools_only_registered_when_requested(workspace: Workspace) -> None:
+    default_names = [d.name for d in default_tool_registry(workspace).definitions()]
+    editing_names = [
+        d.name
+        for d in default_tool_registry(workspace, include_edit=True).definitions()
+    ]
+
+    assert "edit_file" not in default_names
+    assert editing_names[-2:] == ["edit_file", "write_file"]
+
+
+def test_edit_file_replaces_one_occurrence(
+    workspace: Workspace, tmp_path: Path
+) -> None:
+    registry = default_tool_registry(workspace, include_edit=True)
+
+    result = execute(
+        registry,
+        "edit_file",
+        '{"path": "notes.txt", "old_text": "first line", "new_text": "changed line"}',
+    )
+
+    assert result.ok  # type: ignore[attr-defined]
+    assert (tmp_path / "notes.txt").read_text() == "changed line\nsecond line\n"
+    assert not list(tmp_path.glob(".*.tmp-*"))
+
+
+def test_edit_file_missing_or_ambiguous_anchorLeaves_file_unchanged(
+    workspace: Workspace, tmp_path: Path
+) -> None:
+    target = tmp_path / "src" / "app.py"
+    original = target.read_text()
+    registry = default_tool_registry(workspace, include_edit=True)
+
+    missing = execute(
+        registry,
+        "edit_file",
+        '{"path": "src/app.py", "old_text": "absent", "new_text": "x"}',
+    )
+    ambiguous = execute(
+        registry,
+        "edit_file",
+        '{"path": "notes.txt", "old_text": "line", "new_text": "x"}',
+    )
+
+    assert missing.is_error  # type: ignore[attr-defined]
+    assert "not found" in missing.error  # type: ignore[attr-defined]
+    assert ambiguous.is_error  # type: ignore[attr-defined]
+    assert "occurs 2 times" in ambiguous.error  # type: ignore[attr-defined]
+    assert target.read_text() == original
+
+
+def test_write_file_creates_and_overwrites(
+    workspace: Workspace, tmp_path: Path
+) -> None:
+    registry = default_tool_registry(workspace, include_edit=True)
+
+    created = execute(
+        registry,
+        "write_file",
+        '{"path": "new/dir/file.txt", "content": "hello"}',
+    )
+    overwritten = execute(
+        registry, "write_file", '{"path": "notes.txt", "content": "replaced"}'
+    )
+    escape = execute(registry, "write_file", '{"path": "../evil.txt", "content": "x"}')
+
+    assert created.ok  # type: ignore[attr-defined]
+    assert (tmp_path / "new" / "dir" / "file.txt").read_text() == "hello"
+    assert overwritten.ok  # type: ignore[attr-defined]
+    assert (tmp_path / "notes.txt").read_text() == "replaced"
+    assert escape.is_error  # type: ignore[attr-defined]
+    assert not (tmp_path.parent / "evil.txt").exists()
