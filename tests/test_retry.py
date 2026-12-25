@@ -169,6 +169,20 @@ def test_jitter_is_applied() -> None:
     assert policy.delay_for(1, ProviderTimeoutError("slow")) == 0.5
 
 
+def test_jitter_cannot_exceed_max_delay() -> None:
+    policy = RetryPolicy(base_delay=1.0, max_delay=2.0, jitter=lambda delay: delay * 10)
+    rate_limited = ProviderRateLimitError("limited", status_code=429, retry_after=1.5)
+
+    assert policy.delay_for(1, ProviderTimeoutError("slow")) == 2.0
+    assert policy.delay_for(1, rate_limited) == 2.0
+
+
+def test_negative_jitter_clamps_to_zero() -> None:
+    policy = RetryPolicy(base_delay=1.0, jitter=lambda delay: -5.0)
+
+    assert policy.delay_for(1, ProviderTimeoutError("slow")) == 0.0
+
+
 def test_stream_retries_before_first_chunk() -> None:
     inner = FakeProvider([ProviderTimeoutError("slow"), text_response("streamed")])
     sleep = SleepRecorder()
