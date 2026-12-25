@@ -308,6 +308,8 @@ def _report_turn(result: TurnResult) -> int:
     if result.message is not None:
         print(result.message.content)
 
+    _print_usage(result)
+
     if result.stop_reason is StopReason.MAX_STEPS:
         print(_MAX_STEPS_MESSAGE, file=sys.stderr)
         return 1
@@ -320,7 +322,10 @@ def _print_usage(result: TurnResult) -> None:
     if result.usage is not None:
         parts.append(f"{result.usage.total_tokens} tokens")
     if result.duration_seconds > 0:
-        parts.append(f"{result.duration_seconds:.2f}s")
+        seconds = result.duration_seconds
+        parts.append(
+            f"{seconds:.2f}s" if seconds >= 1 else f"{round(seconds * 1000):.0f}ms"
+        )
     if parts:
         print(f"forge: {', '.join(parts)}", file=sys.stderr)
 

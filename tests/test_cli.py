@@ -9,7 +9,7 @@ import pytest
 from forge_agent.cli import _ProgressEventSink, main
 from forge_agent.config import ProviderConfig
 from forge_agent.messages import Message
-from forge_agent.providers.base import ProviderError
+from forge_agent.providers.base import ProviderError, Usage
 from forge_agent.providers.fake import text_response
 from forge_agent.runtime.events import AgentEvent, EventType
 from forge_agent.sessions import FileSessionStore
@@ -45,7 +45,29 @@ def test_prompt_is_joined_and_sent_to_provider(
     assert request.messages[1:] == [Message(role="user", content="Hello, Forge")]
     captured = capsys.readouterr()
     assert captured.out == "fake response\n"
-    assert captured.err == ""
+    # Usage/duration summary goes to stderr, keeping stdout reply-only.
+    assert captured.err.startswith("forge: ")
+
+
+def test_one_shot_reports_usage_on_stderr(
+    capsys: pytest.CaptureFixture[str],
+    fake_provider: RecordingFakeProvider,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    fake_provider.responses.append(
+        text_response("measured", usage=Usage(total_tokens=42))
+    )
+
+    exit_code = main(
+        ["hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert captured.out == "measured\n"
+    assert "42 tokens" in captured.err
 
 
 def test_provider_receives_validated_configuration(
