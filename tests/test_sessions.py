@@ -11,7 +11,9 @@ from forge_agent.sessions import (
     FileSessionStore,
     SessionNotFoundError,
     SessionRecord,
+    SessionRepository,
     SessionStoreError,
+    TurnRecord,
     is_valid_session_id,
     new_session_id,
 )
@@ -158,6 +160,72 @@ def test_save_leaves_no_temporary_files(store: FileSessionStore) -> None:
     store.save_messages("s-1", [Message(role="user", content="hi")])
 
     assert [p.name for p in store.directory.iterdir()] == ["s-1.json"]
+
+
+def sample_turn() -> TurnRecord:
+    start = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    return TurnRecord(
+        turn_id="turn-1",
+        started_at=start,
+        finished_at=start + timedelta(seconds=2),
+        stop_reason="completed",
+        steps=2,
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        duration_seconds=1.5,
+        tool_results=(
+            {
+                "tool_call_id": "call-1",
+                "tool_name": "echo",
+                "status": "success",
+                "content": "hi",
+                "error": None,
+            },
+        ),
+    )
+
+
+def test_turn_records_round_trip(store: FileSessionStore, clock: Clock) -> None:
+    record = SessionRecord.new("s-1", messages(), turns=[sample_turn()], now=clock.now)
+
+    store.save(record)
+    loaded = store.load("s-1")
+
+    assert loaded.turns == (sample_turn(),)
+
+
+def test_legacy_record_without_turns_loads_empty(
+    store: FileSessionStore, clock: Clock
+) -> None:
+    record = SessionRecord.new("s-1", messages(), now=clock.now)
+    store.save(record)
+    path = store.directory / "s-1.json"
+    data = json.loads(path.read_text())
+    del data["turns"]
+    path.write_text(json.dumps(data))
+
+    assert store.load("s-1").turns == ()
+
+
+def test_save_messages_preserves_turns_by_default(
+    store: FileSessionStore, clock: Clock
+) -> None:
+    store.save(
+        SessionRecord.new("s-1", messages(), turns=[sample_turn()], now=clock.now)
+    )
+
+    record = store.save_messages("s-1", [Message(role="user", content="next")])
+
+    assert record.turns == (sample_turn(),)
+    replaced = store.save_messages("s-1", [], turns=[])
+    assert replaced.turns == ()
+
+
+def test_file_store_satisfies_repository_protocol(store: FileSessionStore) -> None:
+    assert isinstance(store, SessionRepository)
+    store.ping()
+    assert store.directory.is_dir()
 
 
 def test_new_session_id_is_valid_and_sortable() -> None:
