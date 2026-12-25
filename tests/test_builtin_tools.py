@@ -10,11 +10,12 @@ from forge_agent.builtin_tools import (
     edit_file_tool,
     list_files_tool,
     read_file_tool,
+    run_command_tool,
     search_text_tool,
     write_file_tool,
 )
 from forge_agent.messages import ToolCall
-from forge_agent.tools import ToolError
+from forge_agent.tools import ToolCancelledError, ToolContext, ToolError
 
 
 @pytest.fixture
@@ -185,3 +186,87 @@ def test_write_file_creates_and_overwrites(
     assert (tmp_path / "notes.txt").read_text() == "replaced"
     assert escape.is_error  # type: ignore[attr-defined]
     assert not (tmp_path.parent / "evil.txt").exists()
+
+
+def test_run_tools_only_registered_when_requested(workspace: Workspace) -> None:
+    names = [
+        d.name for d in default_tool_registry(workspace, include_run=True).definitions()
+    ]
+
+    assert names[-1] == "run_command"
+    assert run_command_tool(workspace).definition.name == "run_command"
+
+
+def run_registry(workspace: Workspace) -> object:
+    return default_tool_registry(workspace, include_run=True)
+
+
+def test_run_command_reports_output_and_exit_code(
+    workspace: Workspace, tmp_path: Path
+) -> None:
+    registry = run_registry(workspace)
+
+    ok = execute(registry, "run_command", '{"command": "pwd; echo hello-marker"}')
+    failed = execute(registry, "run_command", '{"command": "echo oops; exit 3"}')
+
+    assert ok.ok  # type: ignore[attr-defined]
+    assert "exit_code: 0" in ok.content  # type: ignore[attr-defined]
+    assert "hello-marker" in ok.content  # type: ignore[attr-defined]
+    assert str(tmp_path) in ok.content  # type: ignore[attr-defined]
+    assert failed.ok  # type: ignore[attr-defined]
+    assert "exit_code: 3" in failed.content  # type: ignore[attr-defined]
+    assert "oops" in failed.content  # type: ignore[attr-defined]
+
+
+def test_run_command_scrubs_secret_env(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORGE_API_KEY", "super-secret-key")
+    monkeypatch.setenv("MY_SECRET_VALUE", "hidden-value")
+    registry = run_registry(workspace)
+
+    result = execute(
+        registry,
+        "run_command",
+        '{"command": "echo key=[$FORGE_API_KEY] secret=[$MY_SECRET_VALUE]"}',
+    )
+
+    assert "super-secret-key" not in result.content  # type: ignore[attr-defined]
+    assert "hidden-value" not in result.content  # type: ignore[attr-defined]
+
+
+def test_run_command_times_out_and_kills(workspace: Workspace) -> None:
+    registry = run_registry(workspace)
+
+    result = execute(
+        registry,
+        "run_command",
+        '{"command": "echo start; sleep 30", "timeout_seconds": 1}',
+    )
+
+    assert "timed_out_after: 1s" in result.content  # type: ignore[attr-defined]
+    assert "start" in result.content  # type: ignore[attr-defined]
+
+
+def test_run_command_output_is_capped(workspace: Workspace) -> None:
+    registry = run_registry(workspace)
+
+    result = execute(
+        registry,
+        "run_command",
+        '{"command": "python3 -c \\"print(\'x\' * 40000)\\""}',
+    )
+
+    assert "characters omitted" in result.content  # type: ignore[attr-defined]
+    assert len(result.content) < 20_000  # type: ignore[attr-defined]
+
+
+def test_run_command_cancelled_context_raises(workspace: Workspace) -> None:
+    import threading
+
+    tool = run_command_tool(workspace)
+    event = threading.Event()
+    event.set()
+
+    with pytest.raises(ToolCancelledError):
+        tool.execute({"command": "echo never"}, context=ToolContext(cancel_event=event))

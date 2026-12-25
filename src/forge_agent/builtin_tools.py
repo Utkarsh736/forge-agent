@@ -2,20 +2,27 @@
 
 Every tool is confined to a :class:`Workspace` root: paths are resolved
 (symlinks included) and anything escaping the root is rejected before any
-filesystem access.
+filesystem access. Read-only tools are always available; editing and
+command execution are registered only when explicitly requested.
 """
 
 from __future__ import annotations
 
 import os
+import signal
+import subprocess
+import time
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from forge_agent.messages import ToolDefinition
 from forge_agent.tools import (
     FunctionTool,
     Tool,
+    ToolCancelledError,
+    ToolContext,
     ToolError,
     ToolRegistry,
 )
@@ -26,6 +33,9 @@ MAX_READ_BYTES = 256_000
 MAX_SEARCH_RESULTS = 100
 MAX_SEARCH_FILE_BYTES = 256_000
 MAX_LINE_CHARS = 500
+MAX_COMMAND_TIMEOUT_SECONDS = 600
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 120
+MAX_COMMAND_OUTPUT_CHARS = 16_000
 
 _SKIP_DIRS = frozenset(
     {".git", ".hg", ".pytest_cache", ".venv", "__pycache__", "node_modules"}
@@ -347,15 +357,118 @@ def write_file_tool(workspace: Workspace) -> FunctionTool:
     )
 
 
+class _RunCommandTool:
+    """Run a shell command in the workspace with timeout and output caps."""
+
+    def __init__(self, workspace: Workspace) -> None:
+        self._workspace = workspace
+        self.definition = ToolDefinition(
+            name="run_command",
+            description="Run a shell command in the workspace and return its output and exit code.",
+            parameters=_object_schema(
+                {
+                    "command": {"type": "string", "minLength": 1},
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
+                        "description": f"Timeout in seconds (default {DEFAULT_COMMAND_TIMEOUT_SECONDS}).",
+                    },
+                },
+                required=["command"],
+            ),
+        )
+
+    def execute(
+        self, arguments: Mapping[str, Any], context: ToolContext | None = None
+    ) -> str:
+        ctx = context or ToolContext()
+        ctx.check_cancelled()
+        command = str(arguments["command"])
+        timeout = int(
+            arguments.get("timeout_seconds") or DEFAULT_COMMAND_TIMEOUT_SECONDS
+        )
+        timeout = max(1, min(timeout, MAX_COMMAND_TIMEOUT_SECONDS))
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            executable="/bin/sh",
+            cwd=str(self._workspace.root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+            env=_scrubbed_env(),
+        )
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        cancelled = False
+        while process.poll() is None:
+            if ctx.cancelled:
+                cancelled = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            time.sleep(0.05)
+        if timed_out or cancelled:
+            _terminate(process)
+        output, _ = process.communicate()
+        if cancelled:
+            raise ToolCancelledError("Command cancelled.")
+        status = f"exit_code: {process.returncode}"
+        if timed_out:
+            status = f"timed_out_after: {timeout}s (exit_code: {process.returncode})"
+        return f"{status}\n{_cap_command_output(output)}"
+
+
+def run_command_tool(workspace: Workspace) -> Tool:
+    return _RunCommandTool(workspace)
+
+
+def _terminate(process: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        process.terminate()
+        return
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            process.kill()
+
+
+def _scrubbed_env() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not (key.endswith("_API_KEY") or "SECRET" in key or "TOKEN" in key)
+    }
+
+
+def _cap_command_output(output: str) -> str:
+    if not output.strip():
+        return "(no output)"
+    if len(output) <= MAX_COMMAND_OUTPUT_CHARS:
+        return output.rstrip()
+    half = MAX_COMMAND_OUTPUT_CHARS // 2
+    omitted = len(output) - MAX_COMMAND_OUTPUT_CHARS
+    return f"{output[:half]}\n… ({omitted} characters omitted) …\n{output[-half:]}"
+
+
 def default_tool_registry(
     workspace: Workspace | str | Path | None = None,
     *,
     include_edit: bool = False,
+    include_run: bool = False,
 ) -> ToolRegistry:
     """The built-in tool set for a workspace.
 
-    Read-only tools are always included; editing tools are registered
-    only when ``include_edit`` is set.
+    Read-only tools are always included; editing and command tools are
+    registered only when ``include_edit``/``include_run`` are set.
     """
     ws = (
         workspace
@@ -369,6 +482,8 @@ def default_tool_registry(
     ]
     if include_edit:
         tools.extend([edit_file_tool(ws), write_file_tool(ws)])
+    if include_run:
+        tools.append(run_command_tool(ws))
     return ToolRegistry(tools)
 
 
@@ -378,6 +493,7 @@ __all__ = [
     "edit_file_tool",
     "list_files_tool",
     "read_file_tool",
+    "run_command_tool",
     "search_text_tool",
     "write_file_tool",
 ]
