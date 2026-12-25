@@ -18,7 +18,10 @@ tools through a registry and feed the results back to the model, including a
 built-in workspace tool set (file listing/reading/search by default; editing
 and command execution behind explicit opt-in flags). Chat sessions persist locally and can be resumed,
 listed, and reset across runs, and long histories are compacted against a
-configurable token budget. See [Local workflow](#local-workflow).
+configurable token budget. A deployable HTTP backend (`forge serve`) wraps
+the same runtime with session/turn/cancel/health endpoints, file or
+PostgreSQL session storage, structured logs, and OpenTelemetry traces and
+metrics — see [Deployment](#deployment). See [Local workflow](#local-workflow).
 
 ## Requirements
 
@@ -53,7 +56,7 @@ in this order:
 
 1. CLI flags (`--provider`, `--base-url`, `--api-key`, `--model`, `--timeout`,
    `--max-retries`, `--max-steps`, `--max-context-tokens`, `--reserve-tokens`,
-   `--sessions-dir`)
+   `--sessions-dir`, `--database-url`, `--host`, `--port`, `--api-token`)
 2. Exported environment variables
 3. Values in `.env`
 4. Preset or built-in defaults
@@ -72,6 +75,9 @@ in this order:
 | `FORGE_MAX_STEPS` | No      | `8`     | Model steps allowed per turn             |
 | `FORGE_MAX_CONTEXT_TOKENS` | No | unset (unlimited) | Estimated context budget |
 | `FORGE_RESERVE_TOKENS` | No | `0`     | Tokens held back from the context budget for the reply |
+| `FORGE_DATABASE_URL` (or `DATABASE_URL`) | No | unset | PostgreSQL URL for sessions; unset uses the local JSON file store |
+| `FORGE_API_TOKEN` | No | unset (open) | Bearer token required by the API except health checks |
+| `FORGE_HOST` / `FORGE_PORT` | No | `127.0.0.1` / `8000` | Bind address for `forge serve` |
 
 `FORGE_BASE_URL` should be the API root without `/chat/completions`; Forge adds
 the chat-completions path. Presets live in `config.py`, not in the provider
@@ -292,6 +298,133 @@ the prompt, turn cancellation mid-request). Known limitations:
   are the consent boundary, and `--enable-run` executes arbitrary shell
   commands in the workspace.
 
+## Deployment
+
+The backend is the same `AgentRuntime` behind an HTTP API. The HTTP layer
+owns wire formats only; an application service (`forge_agent/api/service.py`)
+owns session lifecycle and turn execution against provider/repository
+interfaces, so transports can change without touching provider logic.
+
+```bash
+# Local, file-backed sessions:
+uv run forge serve --port 8000
+
+# With PostgreSQL (schema migrates automatically on startup):
+FORGE_DATABASE_URL=postgresql://forge:forge@localhost:5432/forge uv run forge serve
+
+# Containerized API + database:
+cp .env.example .env   # set GROQ_API_KEY / GROQ_MODEL (and FORGE_API_TOKEN)
+docker compose up --build
+curl http://localhost:8000/healthz
+curl http://localhost:8000/readyz
+```
+
+### API
+
+| Endpoint | Description |
+|---|---|
+| `GET /healthz` | Liveness: `{status, version}` (unauthenticated) |
+| `GET /readyz` | Readiness: connector health (session repository ping); 503 when not ready (unauthenticated) |
+| `POST /sessions` | Create a session (`{"session_id": "…"}` optional); 201 created, 200 if it already exists |
+| `GET /sessions` | List session summaries, newest first |
+| `GET /sessions/{id}` | Session record: messages, per-turn audit records, timestamps |
+| `DELETE /sessions/{id}` | Delete a session (409 while a turn is active) |
+| `POST /sessions/{id}/turns` | Send a turn (`{"content": "…"}`); returns stop reason, content, steps, usage, duration, tool results |
+| `POST /sessions/{id}/cancel` | Request cancellation of the active turn (`{active, cancelling}`) |
+
+When `FORGE_API_TOKEN` is set, all but the health endpoints require
+`Authorization: Bearer <token>`. A turn is persisted whatever its outcome
+(completed, provider error, cancelled, max steps).
+
+**Streaming:** send `{"content": "…", "stream": true}` to the turns
+endpoint to receive Server-Sent Events instead of one JSON response:
+`text_delta` (partial text, when the provider streams), `tool_call_requested`,
+`tool_call_completed`, `context_compacted`, a final `turn_completed`
+carrying the same turn view as the JSON response, then `done`. Errors
+before the first frame use normal HTTP status codes; mid-stream failures
+arrive as an `error` event.
+
+### Persistence and data model
+
+Sessions are stored behind the `SessionRepository` interface with two
+implementations: the local JSON file store (default) and PostgreSQL
+(selected by `FORGE_DATABASE_URL`). Stored per session: the full
+normalized message history as JSON (user/assistant messages, tool calls,
+and tool results are all messages), created/updated timestamps, and one
+audit record per turn — turn id, start/finish timestamps, stop reason,
+steps, prompt/completion/total tokens, duration, and per-tool outcomes
+(name, status, content, error). PostgreSQL migrations are versioned,
+applied in order on startup, and tracked in `forge_schema_migrations`;
+re-running them is a no-op.
+
+### Connectors, telemetry, and audit
+
+A **connector** is a long-lived outbound integration with a managed
+lifecycle (start → health → stop) — e.g. the session repository, a future
+database, MCP server, or webhook sink. Providers (per-request) and tools
+(per-call) are separate extension points and are not connectors.
+`ConnectorRegistry` isolates failures so one bad connector cannot stop
+the others; `/readyz` aggregates their health.
+
+Operational telemetry is ephemeral and separate from durable audit data:
+
+| Telemetry (logs/traces/metrics) | Durable audit (repository) |
+|---|---|
+| Structured JSON logs for turns, tools, compaction, failures, persistence | Session messages incl. tool calls/results |
+| OpenTelemetry spans: `forge.turn`, `forge.provider.call`, `forge.tool.<name>` | Per-turn records: timestamps, stop reason, steps, usage, duration, tool outcomes |
+| Metrics: `forge.turns`, `forge.provider.requests`, `forge.tool.calls`, durations, tokens | Session created/updated timestamps |
+
+Logs are JSON lines on stderr (`forge serve` configures them); traces and
+metrics use the OpenTelemetry API with no-op defaults until an SDK/exporter
+is configured in-process.
+
+### Diagrams
+
+```mermaid
+flowchart LR
+    client[HTTP client / CLI] --> api["api/http_server<br/>routes, auth, SSE"]
+    api --> service["api/service<br/>AgentService"]
+    service --> runtime["AgentRuntime + loop"]
+    runtime --> provider["Provider<br/>(retries, streaming)"]
+    runtime --> tools["ToolRegistry<br/>(built-in/custom)"]
+    service --> repo["SessionRepository"]
+    repo --> files["FileSessionStore"]
+    repo --> pg["PostgresSessionStore"]
+    runtime -.->|events| obs["LoggingEventSink<br/>+ OTel spans/metrics"]
+    service -.-> connectors["ConnectorRegistry<br/>(repository health)"]
+```
+
+```mermaid
+flowchart TB
+    user[Developer] -->|"docker compose up"| compose[Compose]
+    compose --> api2["api container<br/>forge serve :8000"]
+    compose --> db[("db container<br/>postgres:16")]
+    api2 -->|"FORGE_DATABASE_URL"| db
+    api2 --> cloud["Groq API<br/>(or host Ollama)"]
+    api2 --> vol["optional workspace volume"]
+```
+
+### Operations and troubleshooting
+
+- **Startup/migrations:** no manual migration step — startup applies
+  pending migrations and records them in `forge_schema_migrations`.
+- **Health:** `curl localhost:8000/healthz` (liveness) and `/readyz`
+  (repository ping via connectors). In Docker, the image healthcheck
+  polls `/healthz`.
+- **Logs:** `docker compose logs -f api` (JSON lines: turn/tool/provider/
+  persistence events with session ids and outcomes).
+- **Reset local data:** `docker compose down -v` deletes the Postgres
+  volume (sessions included) — development only.
+- **401s:** set `FORGE_API_TOKEN` consistently; health endpoints stay open.
+- **Provider errors in turns** return HTTP 200 with
+  `stop_reason: "provider_error"` — the turn is still persisted and the
+  session remains usable.
+- **Ollama from Compose:** set `FORGE_PROVIDER=ollama`,
+  `FORGE_BASE_URL=http://host.docker.internal:11434/v1`, and uncomment
+  `extra_hosts` in `docker-compose.yml`.
+- The stdlib HTTP server is threaded but intentionally simple; put a real
+  reverse proxy in front for internet-facing deployments.
+
 ## Project structure
 
 ```text
@@ -303,7 +436,13 @@ src/forge_agent/
 ├── messages.py        # Normalized messages, tool calls, and tool definitions
 ├── tools.py           # Tool interface, registry, and result lifecycle
 ├── builtin_tools.py   # Workspace-confined built-in tools
-├── sessions.py        # Persistent local sessions (JSON store)
+├── sessions.py        # Session records, turn audit records, file store
+├── postgres_sessions.py  # PostgreSQL session repository + migrations
+├── connectors.py      # Connector lifecycle protocol and registry
+├── observability.py   # Structured logging, traces, and metrics
+├── api/
+│   ├── service.py     # AgentService: sessions, turns, cancellation
+│   └── http_server.py # HTTP/SSE transport, auth, health endpoints
 ├── providers/
 │   ├── __init__.py    # Shared provider exports
 │   ├── base.py        # Provider protocol, models, error taxonomy
@@ -322,21 +461,26 @@ examples/
 └── coding_task.py     # Offline end-to-end coding demo (scripted provider)
 tests/
 ├── conftest.py
+├── test_api.py
 ├── test_builtin_tools.py
 ├── test_cli.py
 ├── test_config.py
+├── test_connectors.py
 ├── test_e2e_coding.py
 ├── test_fake_provider.py
 ├── test_live_provider.py
 ├── test_live_tools.py
 ├── test_context.py
 ├── test_messages.py
+├── test_observability.py
 ├── test_openai_compat.py
+├── test_postgres_sessions.py
 ├── test_provider_conformance.py
 ├── test_retry.py
 ├── test_runtime.py
 ├── test_sessions.py
 └── test_tools.py
+Dockerfile / docker-compose.yml / .dockerignore
 ```
 
 ## Development

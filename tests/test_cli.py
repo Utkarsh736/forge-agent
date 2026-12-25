@@ -160,6 +160,55 @@ def test_invalid_workspace_is_usage_error(
     assert fake_provider.requests == []
 
 
+def test_serve_wires_service_with_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run_server(service, host, port, *, api_token=None):  # type: ignore[no-untyped-def]
+        captured["host"] = host
+        captured["port"] = port
+        captured["api_token"] = api_token
+        record, created = service.create_session("serve-1")
+        captured["session_id"] = record.id
+        captured["created"] = created
+
+    monkeypatch.setattr("forge_agent.cli.run_server", fake_run_server)
+
+    exit_code = main(
+        ["serve", "--host", "0.0.0.0", "--port", "9100"],
+        provider_factory=fake_provider_factory,
+        environ=env_with_sessions(tmp_path),
+    )
+
+    assert exit_code == 0
+    assert captured == {
+        "host": "0.0.0.0",
+        "port": 9100,
+        "api_token": None,
+        "session_id": "serve-1",
+        "created": True,
+    }
+    stored = FileSessionStore(tmp_path / "sessions").load("serve-1")
+    assert stored.id == "serve-1"
+
+
+def test_serve_with_prompt_is_usage_error(
+    capsys: pytest.CaptureFixture[str],
+    fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],
+) -> None:
+    exit_code = main(
+        ["serve", "hello"],
+        provider_factory=fake_provider_factory,
+        environ=VALID_ENV,
+    )
+
+    assert exit_code == 2
+    assert "forge serve" in capsys.readouterr().err
+
+
 def test_provider_receives_validated_configuration(
     fake_provider: RecordingFakeProvider,
     fake_provider_factory: Callable[[ProviderConfig], RecordingFakeProvider],

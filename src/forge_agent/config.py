@@ -35,6 +35,11 @@ ENV_MAX_STEPS = "FORGE_MAX_STEPS"
 ENV_MAX_CONTEXT_TOKENS = "FORGE_MAX_CONTEXT_TOKENS"
 ENV_RESERVE_TOKENS = "FORGE_RESERVE_TOKENS"
 ENV_MAX_RETRIES = "FORGE_MAX_RETRIES"
+ENV_DATABASE_URL = "FORGE_DATABASE_URL"
+ENV_DATABASE_URL_FALLBACK = "DATABASE_URL"
+ENV_API_TOKEN = "FORGE_API_TOKEN"
+ENV_HOST = "FORGE_HOST"
+ENV_PORT = "FORGE_PORT"
 
 _ENV_LOADED = False
 
@@ -139,6 +144,25 @@ class AppConfig(BaseModel):
     max_context_tokens: int | None = Field(default=None, gt=0)
     reserve_tokens: int = Field(default=DEFAULT_RESERVE_TOKENS, ge=0)
     max_retries: int = Field(default=DEFAULT_MAX_RETRIES, ge=0)
+    # None means the local JSON file store; a URL selects PostgreSQL.
+    database_url: str | None = Field(default=None, repr=False)
+    api_token: SecretStr | None = Field(default=None, repr=False)
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+
+    @field_validator("api_token", mode="before")
+    @classmethod
+    def _strip_token(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.strip() or None
+        return value
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def _strip_host(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.strip() or "127.0.0.1"
+        return value
 
     @model_validator(mode="after")
     def _check_reserve(self) -> AppConfig:
@@ -148,6 +172,32 @@ class AppConfig(BaseModel):
         ):
             raise ValueError("reserve_tokens must be less than max_context_tokens")
         return self
+
+
+def resolve_database_url(
+    environ: Mapping[str, str] | None = None,
+    cli_value: str | None = None,
+) -> str | None:
+    """Postgres URL by precedence: CLI, ``FORGE_DATABASE_URL``, ``DATABASE_URL``."""
+    env = os.environ if environ is None else environ
+    if cli_value is not None and cli_value.strip():
+        return cli_value.strip()
+    found = _first_env_text(env, ENV_DATABASE_URL, ENV_DATABASE_URL_FALLBACK)
+    return found[0] if found is not None else None
+
+
+def _resolve_api_token(cli_value: str | None, environ: Mapping[str, str]) -> str | None:
+    if cli_value is not None and cli_value.strip():
+        return cli_value.strip()
+    found = _first_env_text(environ, ENV_API_TOKEN)
+    return found[0] if found is not None else None
+
+
+def _resolve_host(cli_value: str | None, environ: Mapping[str, str]) -> str:
+    if cli_value is not None and cli_value.strip():
+        return cli_value.strip()
+    found = _first_env_text(environ, ENV_HOST)
+    return found[0] if found is not None else "127.0.0.1"
 
 
 def resolve_sessions_dir(
@@ -190,6 +240,10 @@ def load_config(
     max_context_tokens: int | str | None = None,
     reserve_tokens: int | str | None = None,
     max_retries: int | str | None = None,
+    database_url: str | None = None,
+    api_token: str | None = None,
+    host: str | None = None,
+    port: int | str | None = None,
 ) -> AppConfig:
     """Build validated configuration.
 
@@ -229,6 +283,10 @@ def load_config(
             default=DEFAULT_MAX_RETRIES,
             minimum=0,
         ),
+        "database_url": resolve_database_url(env, database_url),
+        "api_token": _resolve_api_token(api_token, env),
+        "host": _resolve_host(host, env),
+        "port": _resolve_int(ENV_PORT, port, env, default=8000, minimum=1),
     }
 
     try:

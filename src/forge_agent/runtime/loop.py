@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from forge_agent.messages import Message, ToolCall
+from forge_agent.observability import record_provider_call, record_tool_call, span
 from forge_agent.providers.base import (
     ModelRequest,
     ModelResponse,
@@ -161,9 +162,14 @@ def run_model_loop(
 
         started = clock()
         try:
-            response = _generate(provider, request, event_sink, step, streaming)
+            with span(
+                "forge.provider.call", {"forge.step": step, "forge.model": model}
+            ):
+                response = _generate(provider, request, event_sink, step, streaming)
         except ProviderError as exc:
-            duration_seconds += clock() - started
+            elapsed = clock() - started
+            duration_seconds += elapsed
+            record_provider_call(outcome="error", duration_seconds=elapsed)
             return _finish(
                 event_sink,
                 stop_reason=StopReason.PROVIDER_ERROR,
@@ -174,7 +180,9 @@ def run_model_loop(
                 duration_seconds=duration_seconds,
             )
         except KeyboardInterrupt:
-            duration_seconds += clock() - started
+            elapsed = clock() - started
+            duration_seconds += elapsed
+            record_provider_call(outcome="cancelled", duration_seconds=elapsed)
             return _finish(
                 event_sink,
                 stop_reason=StopReason.CANCELLED,
@@ -184,7 +192,9 @@ def run_model_loop(
                 duration_seconds=duration_seconds,
             )
         except Exception as exc:  # a misbehaving provider must not crash the turn
-            duration_seconds += clock() - started
+            elapsed = clock() - started
+            duration_seconds += elapsed
+            record_provider_call(outcome="error", duration_seconds=elapsed)
             return _finish(
                 event_sink,
                 stop_reason=StopReason.PROVIDER_ERROR,
@@ -196,7 +206,9 @@ def run_model_loop(
                 usage=total_usage,
                 duration_seconds=duration_seconds,
             )
-        duration_seconds += clock() - started
+        elapsed = clock() - started
+        duration_seconds += elapsed
+        record_provider_call(outcome="success", duration_seconds=elapsed)
         total_usage = _merge_usage(total_usage, response.usage)
 
         state.append(response.message)
@@ -349,10 +361,16 @@ def _execute_tool_calls(
             )
         )
 
-        if cancelled:
-            result = ToolResult.cancelled(call)
-        else:
-            result = registry.execute(call, context=context)
+        with span(
+            f"forge.tool.{call.name}",
+            {"forge.tool_name": call.name, "forge.tool_call_id": call.id},
+        ) as tool_span:
+            if cancelled:
+                result = ToolResult.cancelled(call)
+            else:
+                result = registry.execute(call, context=context)
+            tool_span.set_attribute("forge.tool.status", result.status.value)
+        record_tool_call(tool_name=call.name, status=result.status.value)
 
         state.append(result.to_message())
         results.append(result)

@@ -12,6 +12,7 @@ from forge_agent.config import (
     ProviderConfig,
     default_sessions_dir,
     load_config,
+    resolve_database_url,
     resolve_sessions_dir,
 )
 
@@ -106,6 +107,58 @@ def test_blank_model_is_rejected() -> None:
 def test_invalid_timeout_is_rejected(timeout: str) -> None:
     with pytest.raises(ConfigError, match="GROQ_TIMEOUT must be"):
         load_config(environ={**VALID_ENV, "GROQ_TIMEOUT": timeout})
+
+
+def test_database_url_resolution() -> None:
+    assert load_config(environ=VALID_ENV).database_url is None
+    assert (
+        load_config(
+            environ={**VALID_ENV, "DATABASE_URL": "postgresql://x"}
+        ).database_url
+        == "postgresql://x"
+    )
+    both = {
+        **VALID_ENV,
+        "DATABASE_URL": "postgresql://fallback",
+        "FORGE_DATABASE_URL": "postgresql://forge",
+    }
+    assert load_config(environ=both).database_url == "postgresql://forge"
+    assert (
+        load_config(environ=both, database_url="postgresql://cli").database_url
+        == "postgresql://cli"
+    )
+    assert resolve_database_url({}) is None
+    # credentials never leak into the config repr
+    assert "postgresql://forge" not in repr(load_config(environ=both))
+
+
+def test_api_server_settings_defaults_and_overrides() -> None:
+    config = load_config(environ=VALID_ENV)
+    assert config.host == "127.0.0.1"
+    assert config.port == 8000
+    assert config.api_token is None
+
+    env_config = load_config(
+        environ={
+            **VALID_ENV,
+            "FORGE_HOST": "0.0.0.0",
+            "FORGE_PORT": "9000",
+            "FORGE_API_TOKEN": "env-token",
+        }
+    )
+    assert env_config.host == "0.0.0.0"
+    assert env_config.port == 9000
+    assert env_config.api_token.get_secret_value() == "env-token"  # type: ignore[union-attr]
+    assert "env-token" not in repr(env_config)
+
+    cli_config = load_config(
+        environ=VALID_ENV, host="localhost", port=7000, api_token="cli-token"
+    )
+    assert cli_config.host == "localhost"
+    assert cli_config.port == 7000
+
+    with pytest.raises(ConfigError, match="FORGE_PORT must be at least 1"):
+        load_config(environ={**VALID_ENV, "FORGE_PORT": "0"})
 
 
 def test_budget_defaults() -> None:
