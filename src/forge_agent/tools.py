@@ -2,8 +2,10 @@
 
 A tool is any object with a ``definition`` (:class:`ToolDefinition`) and an
 ``execute(arguments, context)`` method returning the text the model should
-see. Model output is untrusted: the registry parses and checks call
-arguments before dispatch and turns every failure mode -- unknown tool,
+see. Model output is untrusted: the registry parses call arguments and
+validates them against the tool's declared schema (required fields, types,
+and the other constraints implemented by :func:`validate_tool_arguments`)
+before dispatch, and turns every failure mode -- unknown tool,
 invalid arguments, a tool raising -- into an error :class:`ToolResult`
 rather than an exception escaping into the turn. Cancellation is the one
 result that stops a turn instead of being fed back to the model.
@@ -12,6 +14,7 @@ result that stops a turn instead of being fed back to the model.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -213,6 +216,7 @@ class ToolRegistry:
 
         try:
             arguments = parse_tool_arguments(call)
+            validate_tool_arguments(tool.definition, arguments)
         except ToolArgumentError as exc:
             return ToolResult.error_result(call, str(exc))
 
@@ -266,6 +270,183 @@ def parse_tool_arguments(call: ToolCall) -> dict[str, Any]:
     return parsed
 
 
+def validate_tool_arguments(
+    definition: ToolDefinition, arguments: Mapping[str, Any]
+) -> None:
+    """Validate parsed arguments against a tool's declared schema.
+
+    Implements the JSON-schema subset tool authors actually declare:
+    ``type`` (including bool-aware integer/number checks), ``required``,
+    ``properties``, ``additionalProperties``, ``items``, ``enum``, string
+    length/``pattern``, numeric bounds, and array size. Unknown keywords
+    are ignored. Raises :class:`ToolArgumentError` naming every problem
+    found, so the model can correct its call in one round trip.
+    """
+    errors: list[str] = []
+    _validate_value(arguments, definition.parameters, "", errors)
+    if errors:
+        raise ToolArgumentError(
+            f"Invalid arguments for tool '{definition.name}': "
+            + "; ".join(errors)
+            + "."
+        )
+
+
+def _matches_type(value: Any, type_name: str) -> bool:
+    if type_name == "string":
+        return isinstance(value, str)
+    if type_name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if type_name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if type_name == "boolean":
+        return isinstance(value, bool)
+    if type_name == "object":
+        return isinstance(value, dict)
+    if type_name == "array":
+        return isinstance(value, list)
+    if type_name == "null":
+        return value is None
+    return True  # unknown type names impose no constraint
+
+
+def _validate_value(value: Any, schema: Any, path: str, errors: list[str]) -> None:
+    if not isinstance(schema, Mapping):
+        return
+    label = f"argument '{path}'" if path else "arguments"
+
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{label} must be one of {list(schema['enum'])}")
+
+    expected = schema.get("type")
+    if isinstance(expected, str):
+        if not _matches_type(value, expected):
+            errors.append(f"{label} must be of type {expected}")
+            return
+    elif (
+        isinstance(expected, list)
+        and expected
+        and not any(
+            _matches_type(value, item) for item in expected if isinstance(item, str)
+        )
+    ):
+        errors.append(
+            f"{label} must be of type {' or '.join(str(i) for i in expected)}"
+        )
+        return
+
+    if isinstance(value, dict):
+        _validate_object(value, schema, path, errors)
+    elif isinstance(value, list):
+        _validate_array(value, schema, path, errors)
+    elif isinstance(value, str):
+        _validate_string(value, schema, label, errors)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        _validate_number(value, schema, label, errors)
+
+
+def _validate_object(
+    value: dict[str, Any],
+    schema: Mapping[str, Any],
+    path: str,
+    errors: list[str],
+) -> None:
+    prefix = f"argument '{path}'" if path else "arguments"
+    for name in schema.get("required") or []:
+        if name not in value:
+            errors.append(
+                f"missing required argument '{name}'"
+                if not path
+                else f"{prefix} is missing required field '{name}'"
+            )
+
+    properties = schema.get("properties") or {}
+    if isinstance(properties, Mapping):
+        for name, subschema in properties.items():
+            if name in value:
+                child = f"{path}.{name}" if path else name
+                _validate_value(value[name], subschema, child, errors)
+
+    additional = schema.get("additionalProperties", True)
+    if additional is False:
+        for name in value:
+            if isinstance(properties, Mapping) and name not in properties:
+                errors.append(
+                    f"unknown argument '{name}'"
+                    if not path
+                    else f"{prefix} has unknown field '{name}'"
+                )
+    elif isinstance(additional, Mapping):
+        for name, item in value.items():
+            if isinstance(properties, Mapping) and name in properties:
+                continue
+            child = f"{path}.{name}" if path else name
+            _validate_value(item, additional, child, errors)
+
+
+def _validate_array(
+    value: list[Any],
+    schema: Mapping[str, Any],
+    path: str,
+    errors: list[str],
+) -> None:
+    label = f"argument '{path}'" if path else "arguments"
+    min_items = schema.get("minItems")
+    if isinstance(min_items, int) and len(value) < min_items:
+        errors.append(f"{label} must contain at least {min_items} items")
+    max_items = schema.get("maxItems")
+    if isinstance(max_items, int) and len(value) > max_items:
+        errors.append(f"{label} must contain at most {max_items} items")
+    item_schema = schema.get("items")
+    if isinstance(item_schema, Mapping):
+        for index, item in enumerate(value):
+            _validate_value(item, item_schema, f"{path}[{index}]", errors)
+
+
+def _validate_string(
+    value: str,
+    schema: Mapping[str, Any],
+    label: str,
+    errors: list[str],
+) -> None:
+    min_length = schema.get("minLength")
+    if isinstance(min_length, int) and len(value) < min_length:
+        errors.append(f"{label} must be at least {min_length} characters long")
+    max_length = schema.get("maxLength")
+    if isinstance(max_length, int) and len(value) > max_length:
+        errors.append(f"{label} must be at most {max_length} characters long")
+    pattern = schema.get("pattern")
+    if isinstance(pattern, str):
+        try:
+            matched = re.search(pattern, value) is not None
+        except re.error:
+            matched = True
+        if not matched:
+            errors.append(f"{label} must match pattern {pattern!r}")
+
+
+def _validate_number(
+    value: int | float,
+    schema: Mapping[str, Any],
+    label: str,
+    errors: list[str],
+) -> None:
+    bounds = (
+        ("minimum", lambda v, b: v < b, "at least"),
+        ("maximum", lambda v, b: v > b, "at most"),
+        ("exclusiveMinimum", lambda v, b: v <= b, "greater than"),
+        ("exclusiveMaximum", lambda v, b: v >= b, "less than"),
+    )
+    for keyword, violates, wording in bounds:
+        bound = schema.get(keyword)
+        if (
+            isinstance(bound, (int, float))
+            and not isinstance(bound, bool)
+            and violates(value, bound)
+        ):
+            errors.append(f"{label} must be {wording} {bound}")
+
+
 def ensure_registry(tools: ToolRegistry | Iterable[Tool] | None) -> ToolRegistry:
     """Normalize registry/iterable/None tool arguments into a registry."""
     if tools is None:
@@ -287,4 +468,5 @@ __all__ = [
     "ToolResultStatus",
     "ensure_registry",
     "parse_tool_arguments",
+    "validate_tool_arguments",
 ]

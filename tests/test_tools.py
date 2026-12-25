@@ -9,12 +9,14 @@ import pytest
 from forge_agent.messages import ToolCall, ToolDefinition
 from forge_agent.tools import (
     FunctionTool,
+    ToolArgumentError,
     ToolCancelledError,
     ToolContext,
     ToolError,
     ToolRegistry,
     ToolResultStatus,
     parse_tool_arguments,
+    validate_tool_arguments,
 )
 
 
@@ -199,3 +201,131 @@ def test_tool_can_poll_context_for_cancellation() -> None:
     )
 
     assert result.is_cancelled
+
+
+def strict_tool(seen: list[Mapping[str, Any]] | None = None) -> FunctionTool:
+    def run(arguments: Mapping[str, Any]) -> str:
+        if seen is not None:
+            seen.append(arguments)
+        return "ran"
+
+    return FunctionTool(
+        "strict",
+        run,
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "minLength": 2},
+                "count": {"type": "integer", "minimum": 1, "maximum": 5},
+                "mode": {"type": "string", "enum": ["fast", "slow"]},
+                "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+                "config": {
+                    "type": "object",
+                    "properties": {"retries": {"type": "integer"}},
+                    "required": ["retries"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def execute_strict(arguments: str) -> Any:
+    return ToolRegistry([strict_tool()]).execute(
+        call(name="strict", arguments=arguments)
+    )
+
+
+def test_valid_arguments_against_schema_run_the_tool() -> None:
+    seen: list[Mapping[str, Any]] = []
+    registry = ToolRegistry([strict_tool(seen)])
+
+    result = registry.execute(
+        call(
+            name="strict",
+            arguments='{"text": "hi", "count": 3, "config": {"retries": 1}}',
+        )
+    )
+
+    assert result.ok
+    assert seen == [{"text": "hi", "count": 3, "config": {"retries": 1}}]
+
+
+def test_missing_required_argument_is_schema_error_and_tool_not_run() -> None:
+    seen: list[Mapping[str, Any]] = []
+    registry = ToolRegistry([strict_tool(seen)])
+
+    result = registry.execute(call(name="strict", arguments="{}"))
+
+    assert result.is_error
+    assert result.error == (
+        "Invalid arguments for tool 'strict': missing required argument 'text'."
+    )
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ('{"text": 42}', "argument 'text' must be of type string"),
+        ('{"text": "x"}', "argument 'text' must be at least 2 characters long"),
+        (
+            '{"text": "hi", "count": "three"}',
+            "argument 'count' must be of type integer",
+        ),
+        ('{"text": "hi", "count": true}', "argument 'count' must be of type integer"),
+        ('{"text": "hi", "count": 1.5}', "argument 'count' must be of type integer"),
+        ('{"text": "hi", "count": 9}', "argument 'count' must be at most 5"),
+        (
+            '{"text": "hi", "mode": "medium"}',
+            "argument 'mode' must be one of ['fast', 'slow']",
+        ),
+        (
+            '{"text": "hi", "tags": ["a", 2]}',
+            "argument 'tags[1]' must be of type string",
+        ),
+        ('{"text": "hi", "surprise": 1}', "unknown argument 'surprise'"),
+        (
+            '{"text": "hi", "config": {}}',
+            "argument 'config' is missing required field 'retries'",
+        ),
+        (
+            '{"text": "hi", "config": {"retries": 1, "extra": 2}}',
+            "argument 'config' has unknown field 'extra'",
+        ),
+    ],
+)
+def test_schema_violations_are_error_results(arguments: str, message: str) -> None:
+    result = execute_strict(arguments)
+
+    assert result.is_error
+    assert result.error is not None
+    assert result.error.startswith("Invalid arguments for tool 'strict':")
+    assert message in result.error
+
+
+def test_multiple_schema_problems_are_reported_together() -> None:
+    result = execute_strict('{"count": 9}')
+
+    assert result.is_error
+    assert "missing required argument 'text'" in result.error
+    assert "argument 'count' must be at most 5" in result.error
+
+
+def test_extra_fields_allowed_by_default() -> None:
+    tool = FunctionTool("anything", lambda args: "ok", parameters={"type": "object"})
+
+    result = ToolRegistry([tool]).execute(
+        call(name="anything", arguments='{"whatever": [1, 2]}')
+    )
+
+    assert result.ok
+
+
+def test_validate_tool_arguments_raises_tool_argument_error() -> None:
+    definition = strict_tool().definition
+
+    with pytest.raises(ToolArgumentError, match="missing required argument 'text'"):
+        validate_tool_arguments(definition, {})
