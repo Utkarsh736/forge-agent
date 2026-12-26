@@ -1,44 +1,51 @@
-# Forge Landing Video
+# Forge landing video
 
-A 1920x1080 @ 30 fps video made with [fframes](https://github.com/dmtrKovalenko/fframes),
-rendered with the Skia (Vulkan) backend.
+A 14-second, silent, 1920×1080 @ 30 fps loop for the Forge landing page: one
+simulated `forge chat` turn. A developer asks where the step limit stops a turn,
+the request goes to a model provider, Forge runs `search_text` in the workspace,
+the result goes back to the provider, and the answer returns to the terminal. The
+turn is saved as a session and resumed with `--continue`.
+
+Everything typeset in the terminal is copied from `src/forge_agent/cli.py` (the
+chat banner, `You:` prompt, `Running search_text…`, the `forge: N tokens, Xs`
+usage line) and the tool-result format in `src/forge_agent/builtin_tools.py`
+(`path:line: excerpt`). The answer's content is the real check at
+`runtime/loop.py:257` (`if step == max_steps:`). Token counts are illustrative.
+No live connection, credentials, or unimplemented capability is shown.
 
 | file | what |
 | --- | --- |
-| `src/lib.rs` | the video: scenes, animation, audio map |
+| `src/lib.rs` | the video (single scene, `AudioMap::none()`) |
 | `src/main.rs` | the command line (`fframes::cli`) |
-| `build.rs` | lets the executable find the shared engine and Rust runtime |
-| `media/` | fonts, images and audio embedded into the binary |
+| `media/` | IBM Plex fonts embedded into the binary |
+| `OFL.txt` | SIL Open Font License 1.1 for the fonts (kept outside `media/`, which only accepts media files) |
+| `../assets/` | exported `forge-demo.mp4` and `forge-demo-poster.png` for the site |
 
-## Work on it
+## Fonts
 
-Standalone projects enable incremental compilation for release builds. Use `--release`
-throughout editing so CPU rendering, scene code and GPU preparation keep release optimization.
-The first build warms the cache; subsequent edits reuse it. Keep Cargo features and the target
-directory consistent between checks. The profile uses 16 codegen units, the usual release
-count, instead of the larger incremental default. Existing workspace projects configure
-profiles in their workspace-root `Cargo.toml`.
+IBM Plex Sans (400/500/600) and IBM Plex Mono (400/500/600), OFL 1.1.
+Downloaded from Google Fonts (`fonts.googleapis.com/css2?family=IBM+Plex+Mono`,
+`family=IBM+Plex+Sans`, static TTFs from `fonts.gstatic.com`); license text from
+<https://github.com/IBM/plex>. The same files can serve the landing page CSS.
 
-If a frame panics, rerun the command with `RUST_BACKTRACE=1` to see the functions on the
-stack. Release builds carry no debug info, which keeps the binaries small and the links short.
-
-On macOS and Linux with a dynamic C runtime, the default `dynamic-linking` feature lets
-Cargo reuse the linked fframes engine after a scene edit. For an executable you can move
-away from the build directory and Rust toolchain, build with
-`cargo build --release --no-default-features` to link the Rust libraries into the executable.
+## Building
 
 ```sh
-cargo run --release -- timeline                      # scenes, duration, audio tracks
-cargo run --release -- frame 1s,50%,end              # PNGs into frames/ and the problems found in them
-cargo run --release -- strip 0..2s -n 8        # contact sheet, writes strip.png
-cargo run --release -- onion "0..1.5s"  # motion trail of an entrance, writes onion.png
-cargo run --release -- inspect                       # missing media/fonts, clipped text, panics in any frame
-cargo run --release -- render 0..2s --draft    # a part of the video, half resolution, fast preset
-cargo run --release -- audio analyze --waveform w.png  # loudness (LUFS), peaks, silence per scene
-cargo run --release -- render                        # the final video, writes out.mp4
-cargo run --release -- preview                       # real-time GPU window with sound (space, h/l, j/k, q)
+cargo build --release        # first build compiles FFmpeg from source (see Cargo.toml), several minutes
+cargo run --release -- timeline
+cargo run --release -- inspect --fail-on warning
+cargo run --release -- inspect --pops
+cargo run --release -- strip -n 14          # contact sheet -> strip.png (gitignored)
+cargo run --release -- frame 6s,9s          # full-size PNGs -> frames/ (gitignored)
+cargo run --release -- preview 8s           # real-time GPU window from 8s (space, h/l, j/k, q)
+cargo run --release -- render -o ../assets/forge-demo.mp4
+cargo run --release -- frame 10.9s -o ../assets/poster-tmp && mv ../assets/poster-tmp/*.png ../assets/forge-demo-poster.png
 ```
 
-Times accept frames (`120`), seconds (`3.2s`), `m:ss`, percentages (`50%`), scenes (`DataScene`,
-`#1`) and offsets inside scenes (`DataScene@1.5s`, `@50%`, `@end`). Add `--json` to any
-command for machine-readable output.
+Times accept frames (`120`), seconds (`3.2s`), percentages (`50%`), and scene
+offsets (`@1.5s`, `@end`). Add `--json` for machine-readable output.
+
+`Cargo.toml` enables `ffmpeg-sys-fframes/build` so FFmpeg compiles against the
+system x264 on this machine (the prebuilt archive targets x264 API 163; Ubuntu
+ships 165). On a machine where the prebuilt archive links cleanly, that direct
+dependency can be removed.
