@@ -7,6 +7,13 @@ An open-source, modular, model-agnostic agent harness built with Python.
 Forge aims to provide a terminal-based environment for interacting with LLMs,
 executing tools, managing sessions, and performing multi-step tasks.
 
+## Demo
+
+
+https://github.com/user-attachments/assets/47ed7786-b6bd-4e44-bd02-c5cb084dd250
+
+
+
 ## Status
 
 Pre-alpha. Forge has a typed provider boundary, normalized messages and
