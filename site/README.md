@@ -10,7 +10,7 @@ python3 -m http.server 8000 --directory site
 
 Open http://localhost:8000
 
-Deploy: `.github/workflows/pages.yml` publishes this folder to GitHub Pages on pushes to `main` that touch `site/`. In the repository settings, set the Pages source to GitHub Actions.
+Deploy: `.github/workflows/pages.yml` publishes this folder to GitHub Pages on pushes to `main` that touch `site/`. The workflow enables Pages with GitHub Actions as the source on its first run.
 
 Assets:
 
