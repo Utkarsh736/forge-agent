@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="sharp">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <meta name="description" content="Forge is an open-source Python agent runtime. You control the provider, the tools, and the session store. Pre-alpha.">
+  <title>Forge: an agent runtime you can inspect, extend, and run</title>
+  <meta property="og:title" content="Forge: an agent runtime you can inspect, extend, and run">
+  <meta property="og:description" content="Model-agnostic agent harness in Python. Typed provider boundary, workspace tools behind explicit flags, persistent sessions. Pre-alpha.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23211f1c'/%3E%3Ctext x='16' y='23' font-family='monospace' font-size='18' fill='%23f2b544' text-anchor='middle'%3EF%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- kind: software | palette: graphite #211F1C, warm off-white #FAF6EE, amber #B7791F, rule #DED5C3 | type: IBM Plex Sans + IBM Plex Mono (from demo assets) | hero: product demo video -->
+<a class="skip-link" href="#main">Skip to main content</a>
+
+<header class="topbar">
+  <div class="wrap navrow">
+    <a class="brand" href="#top" aria-label="Forge home">
+      <span class="brand-mark" aria-hidden="true">F</span>
+      <span class="brand-name">Forge</span>
+      <span class="brand-status">pre-alpha</span>
+    </a>
+    <button class="menu-button" type="button" aria-expanded="false" aria-controls="site-nav" data-menu-button>
+      <span aria-hidden="true">Menu</span>
+    </button>
+    <nav class="site-nav" id="site-nav" aria-label="Sections" data-nav>
+      <a href="#architecture">Architecture</a>
+      <a href="#providers">Providers</a>
+      <a href="#tools">Tools</a>
+      <a href="#sessions">Sessions</a>
+      <a href="#backend">HTTP backend</a>
+      <a class="nav-cta" href="https://github.com/Utkarsh736/forge-agent" target="_blank" rel="noreferrer">View Forge on GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <!-- Hero -->
+  <section class="hero" id="top" data-enter aria-labelledby="hero-title">
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="status-line"><span class="status-dot" aria-hidden="true"></span> Pre-alpha software, built in the open</p>
+        <h1 id="hero-title">An agent runtime you can inspect, extend, and run.</h1>
+        <p class="lede">Forge is an open-source harness in Python. You pick the model provider, grant the tools, and choose where sessions live. The code between those choices stays readable.</p>
+        <div class="hero-actions">
+          <a class="button button-solid" href="https://github.com/Utkarsh736/forge-agent" target="_blank" rel="noreferrer">View the repository on GitHub</a>
+          <a class="button button-tonal" href="#quickstart">Jump to the quickstart</a>
+        </div>
+        <p class="hero-meta">Python 3.12 or newer <span aria-hidden="true">·</span> MIT licence <span aria-hidden="true">·</span> Groq, Ollama, or any OpenAI-compatible endpoint</p>
+      </div>
+      <div class="hero-media">
+        <div class="video-frame">
+          <video id="demo-video" width="640" height="360" poster="assets/media/forge-demo-poster.png" loop muted playsinline controls preload="metadata" aria-label="Demo: one Forge chat turn. A question goes to a provider, Forge runs search_text in the workspace, the result returns to the provider, and the answer comes back. The session is saved and resumed.">
+            <source src="assets/media/forge-demo.mp4" type="video/mp4">
+          </video>
+          <button class="video-toggle" type="button" data-video-toggle aria-pressed="false">Pause demo</button>
+        </div>
+      </div>
+    </div>
+    <div class="wrap">
+      <ul class="hero-facts">
+        <li><strong>Typed provider boundary</strong><span>One <code>generate</code> contract. Retry and streaming sit behind it.</span></li>
+        <li><strong>Tools behind flags</strong><span>Read and search by default. Edit and run only when you opt in.</span></li>
+        <li><strong>Sessions you keep</strong><span>Chat persists to files, or PostgreSQL when you configure it.</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Architecture -->
+  <section class="section" id="architecture" aria-labelledby="arch-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="arch-title">Architecture of the runtime</h2>
+        <p>Two entry points feed one runtime. The runtime talks to a provider and a tool registry. Sessions and observability branch off the sides, and they stay separate.</p>
+      </div>
+      <div class="arch-grid">
+        <ol class="arch-steps">
+          <li data-step="entry">
+            <h3>Entry points</h3>
+            <p>The CLI calls <code>AgentRuntime</code> directly. HTTP requests pass through the HTTP server and <code>AgentService</code>, which then call the same runtime.</p>
+          </li>
+          <li data-step="runtime">
+            <h3>One turn loop</h3>
+            <p><code>AgentRuntime</code> sends history to the provider, runs any tool calls in order, records each result, and asks again. Tool calls keep the loop going. A plain answer ends the turn.</p>
+          </li>
+          <li data-step="external">
+            <h3>Provider and tools</h3>
+            <p>The runtime offers tools from a <code>ToolRegistry</code> and sends model requests through the provider interface. You swap either side without touching the loop.</p>
+          </li>
+          <li data-step="persistence">
+            <h3>Storage and telemetry</h3>
+            <p>The CLI and <code>AgentService</code> use a <code>SessionRepository</code>: local JSON files by default, PostgreSQL when <code>FORGE_DATABASE_URL</code> is set. Runtime events feed structured logs and OpenTelemetry. Telemetry stays ephemeral. Session and turn audit records stay durable in the repository.</p>
+          </li>
+        </ol>
+
+        <div class="diagram" role="img" aria-label="Diagram: a developer uses the CLI, or an HTTP client talks to the HTTP server and AgentService. Both paths call AgentRuntime. AgentRuntime calls a provider and a ToolRegistry. The CLI and AgentService write to a SessionRepository backed by files or PostgreSQL. Runtime events go to logs and OpenTelemetry, separate from durable audit records.">
+          <div class="d-row d-row-entries" aria-hidden="true">
+            <span class="node" data-node="cli">CLI<small>forge · forge chat · calls the runtime directly</small></span>
+            <span class="arrow">+</span>
+            <span class="node" data-node="http">HTTP client → HTTP server<small><span data-node="service">then AgentService</span> · routes · auth · SSE</small></span>
+          </div>
+          <p class="d-down" aria-hidden="true">↓&nbsp; both entry points call</p>
+          <div class="d-row" aria-hidden="true">
+            <span class="node node-runtime node-wide" data-node="runtime">AgentRuntime<small>model-step loop · tool results back into history · emits events</small></span>
+          </div>
+          <p class="d-down" aria-hidden="true">↓&nbsp; the runtime calls</p>
+          <div class="d-row d-row-split" aria-hidden="true">
+            <span class="node" data-node="provider">Provider<small>OpenAI-compatible adapter · optional streaming</small></span>
+            <span class="arrow">+</span>
+            <span class="node" data-node="tools">ToolRegistry<small>built-in and custom tools</small></span>
+          </div>
+          <div class="d-row d-row-split d-row-low" aria-hidden="true">
+            <span class="node" data-node="repo">SessionRepository<small>used by CLI and AgentService</small></span>
+            <span class="arrow">→</span>
+            <span class="node" data-node="store">File store or PostgreSQL<small>messages and per-turn audit records</small></span>
+          </div>
+          <div class="d-row d-row-obs" aria-hidden="true">
+            <span class="node node-obs" data-node="obs">Runtime events ┄ Logs and OpenTelemetry<small>ephemeral telemetry, separate from audit records above</small></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Providers -->
+  <section class="section section-alt" id="providers" aria-labelledby="providers-title">
+    <div class="wrap two-col">
+      <div>
+        <h2 id="providers-title">Provider layer</h2>
+        <p class="section-lede">Providers implement one typed interface. The OpenAI-compatible adapter speaks HTTPX to any endpoint that follows that API shape.</p>
+        <ul class="plain-list">
+          <li><strong>Presets live in config.</strong> Groq is the default. The Ollama preset points at a local server and needs no API key.</li>
+          <li><strong>Endpoints stay configurable.</strong> Set <code>FORGE_BASE_URL</code>, <code>FORGE_API_KEY</code>, and <code>FORGE_MODEL</code> for another OpenAI-compatible service.</li>
+          <li><strong>Failures carry context.</strong> Typed errors keep the status code and any <code>Retry-After</code> hint for the retry wrapper.</li>
+          <li><strong>Streaming is optional.</strong> Providers may add a <code>stream</code> method. Interactive chat uses it when the provider supports it. One-shot prompts use <code>generate</code> and print one clean reply.</li>
+        </ul>
+      </div>
+      <div class="panel" aria-label="Provider interface example">
+        <p class="panel-label">The contract</p>
+        <pre><code>def generate(request: ModelRequest)
+    -&gt; ModelResponse: ...</code></pre>
+        <p class="panel-label">Presets you can select</p>
+        <pre><code>FORGE_PROVIDER=groq     # hosted, needs a key
+FORGE_PROVIDER=ollama   # localhost:11434, no key
+FORGE_BASE_URL=...      # any compatible API root</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tools -->
+  <section class="section" id="tools" aria-labelledby="tools-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="tools-title">Tools and the consent boundary</h2>
+        <p>Forge registers workspace tools in the CLI. Listing, reading, and searching run by default. Editing files and running commands need flags. Those flags are the consent boundary because Forge has no per-call approval prompts.</p>
+      </div>
+      <div class="table-wrap" tabindex="0" aria-label="Built-in tools and how you enable them">
+        <table>
+          <thead>
+            <tr><th scope="col">Tool</th><th scope="col">Available</th><th scope="col">What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>list_files</code></td><td>By default</td><td>Lists a workspace directory, with an optional capped recursion.</td></tr>
+            <tr><td><code>read_file</code></td><td>By default</td><td>Reads a UTF-8 text file with line numbers. Output stays capped.</td></tr>
+            <tr><td><code>search_text</code></td><td>By default</td><td>Searches literal text across workspace files. Binary and oversized files are skipped.</td></tr>
+            <tr><td><code>edit_file</code>, <code>write_file</code></td><td><code>--enable-edit</code></td><td>Replaces one exact occurrence, or creates and overwrites a file.</td></tr>
+            <tr><td><code>run_command</code></td><td><code>--enable-run</code></td><td>Runs a shell command in the workspace with a timeout and an output cap.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note-grid">
+        <article>
+          <h3>Workspace confinement</h3>
+          <p>Paths resolve through symlinks and must stay under the workspace root. A path that escapes the root gets rejected before a tool runs.</p>
+        </article>
+        <article>
+          <h3>Argument validation</h3>
+          <p>The registry validates arguments against each tool schema before dispatch. Unknown tools and invalid arguments become error results the model can read and recover from.</p>
+        </article>
+        <article>
+          <h3>No approval prompts</h3>
+          <p>Pass <code>--enable-edit</code> or <code>--enable-run</code> only in a workspace where model-driven edits or commands are acceptable.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Sessions -->
+  <section class="section section-alt" id="sessions" aria-labelledby="sessions-title">
+    <div class="wrap two-col">
+      <div>
+        <h2 id="sessions-title">Sessions and context</h2>
+        <p class="section-lede">Chat sessions persist across runs. You resume, list, and reset them from the CLI. A one-shot prompt without a session stays ephemeral and writes nothing.</p>
+        <ul class="plain-list">
+          <li><strong>Resume work.</strong> Use <code>--continue</code> for the latest session, or <code>--session my-feature</code> to name one.</li>
+          <li><strong>Every chat turn saves.</strong> Forge persists the turn after provider failures and interruptions too, not after success only.</li>
+          <li><strong>Budgets stay approximate.</strong> Token counts use an estimate of about four characters per token. Forge does not assume a provider tokenizer.</li>
+          <li><strong>Compaction protects tool pairs.</strong> Past the budget, Forge summarises the middle of the history and never separates a tool call from its result.</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <p class="panel-label">Session commands</p>
+        <pre><code>uv run forge chat
+uv run forge chat --session my-feature
+uv run forge chat --continue
+uv run forge --list-sessions
+uv run forge --reset-session my-feature</code></pre>
+        <p class="panel-note">Inside chat, <code>/reset</code> clears the current conversation and keeps the session id.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Backend -->
+  <section class="section section-dark" id="backend" aria-labelledby="backend-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="backend-title">HTTP backend you run yourself</h2>
+        <p><code>forge serve</code> puts the same runtime behind HTTP. You host it on your machine or your server. Forge does not run a hosted service for you.</p>
+      </div>
+      <div class="backend-grid">
+        <div class="table-wrap table-wrap-dark" tabindex="0" aria-label="HTTP endpoints">
+          <table>
+            <thead><tr><th scope="col">Endpoint</th><th scope="col">Purpose</th></tr></thead>
+            <tbody>
+              <tr><td><code>GET /healthz</code>, <code>GET /readyz</code></td><td>Liveness and readiness checks</td></tr>
+              <tr><td><code>POST /sessions</code>, <code>GET /sessions</code></td><td>Create and list sessions</td></tr>
+              <tr><td><code>GET /sessions/{id}</code></td><td>Messages and per-turn audit records</td></tr>
+              <tr><td><code>POST /sessions/{id}/turns</code></td><td>Send a turn and get the result</td></tr>
+              <tr><td><code>POST /sessions/{id}/cancel</code></td><td>Cancel the active turn</td></tr>
+              <tr><td><code>DELETE /sessions/{id}</code></td><td>Delete a session</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div>
+          <ul class="plain-list plain-list-dark">
+            <li><strong>Optional streaming.</strong> Send <code>"stream": true</code> on a turn to receive Server-Sent Events instead of one JSON response.</li>
+            <li><strong>Optional auth.</strong> Set <code>FORGE_API_TOKEN</code> and callers send a bearer token. Health endpoints stay open.</li>
+            <li><strong>Your storage choice.</strong> Sessions use local files by default. Set <code>FORGE_DATABASE_URL</code> to use PostgreSQL.</li>
+          </ul>
+          <pre class="inline-code"><code>uv run forge serve --port 8000
+curl http://localhost:8000/healthz</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Quickstart -->
+  <section class="section" id="quickstart" aria-labelledby="quickstart-title">
+    <div class="wrap quickstart-grid">
+      <div>
+        <h2 id="quickstart-title">Quickstart</h2>
+        <p class="section-lede">Clone the repository, sync dependencies with uv, and set your provider values in <code>.env</code>.</p>
+        <p>Local Ollama use needs no API key. Pull a model first, then start chat with the Ollama preset:</p>
+        <pre class="inline-code inline-code-light"><code>ollama pull llama3.2
+FORGE_PROVIDER=ollama uv run forge chat</code></pre>
+      </div>
+      <div class="terminal">
+        <div class="terminal-bar">
+          <span>Terminal</span>
+          <button class="copy-button" type="button" data-copy="quickstart-code">Copy commands</button>
+        </div>
+        <pre id="quickstart-code"><code>git clone git@github.com:Utkarsh736/forge-agent.git
+cd forge-agent
+uv sync
+cp .env.example .env
+# Set GROQ_API_KEY and GROQ_MODEL in .env
+uv run forge "Hello, Forge"
+uv run forge chat</code></pre>
+        <p class="copy-status" role="status" data-copy-status></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Status -->
+  <section class="section close-section" aria-labelledby="status-title">
+    <div class="wrap">
+      <p class="status-line"><span class="status-dot" aria-hidden="true"></span> Pre-alpha: expect rough edges</p>
+      <h2 id="status-title">Status and links</h2>
+      <p class="close-copy">Forge has a typed provider boundary, a working runtime loop, workspace tools, persistent sessions, and an HTTP backend. Forge has not reached a stable release. Read the README for limits before you build on it.</p>
+      <ul class="link-list">
+        <li><a href="https://github.com/Utkarsh736/forge-agent" target="_blank" rel="noreferrer">Repository on GitHub</a></li>
+        <li><a href="https://github.com/Utkarsh736/forge-agent/blob/main/README.md" target="_blank" rel="noreferrer">Read the README</a></li>
+        <li><a href="https://github.com/Utkarsh736/forge-agent/issues" target="_blank" rel="noreferrer">Report an issue</a></li>
+        <li><a href="https://github.com/Utkarsh736/forge-agent/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT licence</a></li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="wrap footer-row">
+    <p><span class="brand-mark brand-mark-small" aria-hidden="true">F</span> Forge contributors</p>
+    <p class="footer-credit">Demo video supplied with the repository. IBM Plex Sans and IBM Plex Mono under the SIL Open Font License 1.1.</p>
+    <p>MIT licence</p>
+  </div>
+</footer>
+
+<script src="script.js" defer></script>
+</body>
+</html>
